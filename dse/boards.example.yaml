@@ -25,7 +25,8 @@ boards:
     cable: "<JTAG serial>"
     uart: /dev/ttyUSB5
     platform: te0865_avoid                             # platform without HPM1, fits the -avoid_* builds
-    build_flags: [-avoid_regions, "X1Y1,X1Y2", -ps_if_regions, "X1Y0,X2Y0"]
+    build_flags: [-avoid_regions, "X1Y1,X1Y2", -ps_if_regions, "X0Y0,X1Y0,X2Y0,X3Y0", -avoid_margin, "6",
+                  -check_rects, "SLICE_X22Y86:SLICE_X40Y103,SLICE_X22Y116:SLICE_X40Y133"]
     fsbl_wait_ms: 15000
     sample_ms: 100                                     # LTM4700 updates READ_POUT about every 70 ms
     unsafe_dap: true                                   # never read PL addresses through the DAP

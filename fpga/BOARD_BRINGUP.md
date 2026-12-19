@@ -266,6 +266,27 @@ All four (A/B at 100/200 MHz) fail in `route_design` before any avoid check: 825
 PS master port (`ps8_0_axi_periph/s00_couplers` downsizer and protocol converter), i.e. in the PS-IF
 pblock that the margin makes 6 rows smaller.
 
+Row builds (2026-12-19, same config): C = `-avoid_regions X1Y1,X1Y2 -ps_if_regions X0Y0,X1Y0,X2Y0,X3Y0
+-avoid_margin 6` (PS-IF pblock over the whole bottom row). 100 MHz routes (WNS +2.09 ns, WHS +0.010 ns,
+48,259 LUT); 200 MHz fails in `route_design` (12 node overlaps).
+
+**Check against the defect stripes (user decision 2026-12-19):** placement and routing still keep out of
+the whole regions X1Y1/X1Y2, but the post-route check (`-check_rects`, `fpga/vivado/avoid_check.tcl`)
+only requires 0 cells and 0 PIPs in the stripes plus 4 rows, `SLICE_X22Y86:SLICE_X40Y103,
+SLICE_X22Y116:SLICE_X40Y133` (INT columns 16-27; `INT_X28` already belongs to X2). Use in the rest of the
+regions is only printed (`region_use`, "not checked"). Rechecked existing projects:
+
+| Build | Stripes |
+|---|---|
+| C 100 MHz | 0 cells, 0 nets with PIPs: clean |
+| `openeye_te0865_avoid` (100 MHz, all earlier board tests) | PS reset net `peripheral_aresetn`, 3 PIPs at INT_X20Y86/Y98/Y122: fails (Y98 is inside a stripe) |
+| `openeye_te0865_avoid_200` | the same reset net, INT_X17Y93/Y117/Y129: fails |
+
+`dse/boards.*.yaml` uses the C flags plus `-check_rects` for the te0865.
+
+Board test of C 100 MHz (2026-12-19, DSE board worker, MNIST blob of config `993f3fbf65`, platform
+`te0865_avoid`): 10/10 correct, 1.629 ms per inference, 5983 inferences in 10 s, no AXI timeouts.
+
 ## 7. Power measurement
 
 App: `/home/lebold/work/vitis_openeye/app_src/power_test.c` (`app_power_<board>`). It scans PS I2C,

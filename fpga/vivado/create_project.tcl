@@ -42,6 +42,13 @@
 #                    separated, e.g. SLICE_X22Y86:SLICE_X41Y103,SLICE_X22Y116:SLICE_X41Y133 (te0865). All
 #                    tiles between the corners (also BRAM, DSP and routing) are avoided; checked
 #                    after routing like -avoid_regions. Not together with -avoid_regions.
+#   -check_rects <list>
+#                    with -avoid_regions: slice rectangles (as for -avoid_rects) that the check after
+#                    routing uses instead of the regions. Placement and routing still keep out of
+#                    the whole regions; cells or PIPs in the regions outside the rectangles are only
+#                    reported. Te0865: the defective stripes plus 4 rows,
+#                    SLICE_X22Y86:SLICE_X40Y103,SLICE_X22Y116:SLICE_X40Y133 (X22-X40 is the slice range
+#                    of X1Y1/X1Y2; X41 already belongs to X2, whose routing is allowed).
 #   -avoid_margin <rows>
 #                    with -avoid_regions: slice rows (BRAM/DSP scaled) next to an avoided region
 #                    above or below that stay out of the pblocks too (default: 0). On the te0865,
@@ -64,7 +71,7 @@ set script_dir [file dirname [file normalize [info script]]]
 # ---------------------------------------------------------------------------
 proc usage {msg} {
     puts "ERROR: $msg"
-    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
+    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-check_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
     exit 1
 }
 
@@ -80,6 +87,7 @@ set opt(avoid_regions) ""
 set opt(ps_if_regions) ""
 set opt(avoid_margin) 0
 set opt(avoid_rects) ""
+set opt(check_rects) ""
 set opt(build)   0
 set opt(jobs)    16
 set opt(force)   0
@@ -90,7 +98,7 @@ while {[llength $rest] > 0} {
     set key [lindex $rest 0]
     switch -- $key {
         -force { set opt(force) 1; set rest [lrange $rest 1 end]; continue }
-        -ip_repo - -dir - -name - -pl_mhz - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -avoid_margin - -build - -jobs {
+        -ip_repo - -dir - -name - -pl_mhz - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -check_rects - -avoid_margin - -build - -jobs {
             if {[llength $rest] < 2} { usage "$key needs a value" }
             set opt([string range $key 1 end]) [lindex $rest 1]
         }
@@ -124,6 +132,11 @@ foreach r $rects {
     if {![regexp {^SLICE_X\d+Y\d+:SLICE_X\d+Y\d+$} $r]} { usage "-avoid_rects: $r is no slice rectangle (SLICE_XaYb:SLICE_XcYd)" }
 }
 if {[llength $rects] && [llength $avoid]} { usage "-avoid_rects and -avoid_regions exclude each other" }
+set check_rects [lsearch -all -inline -not -exact [split [string map {" " ""} $opt(check_rects)] ,] ""]
+foreach r $check_rects {
+    if {![regexp {^SLICE_X\d+Y\d+:SLICE_X\d+Y\d+$} $r]} { usage "-check_rects: $r is no slice rectangle (SLICE_XaYb:SLICE_XcYd)" }
+}
+if {[llength $check_rects] && ![llength $avoid]} { usage "-check_rects needs -avoid_regions" }
 # HPM1 carries only the registers of the firewall; without the firewall the register
 # interconnect gets it as a second, unused master port (as in mt_open_eye_zu19eg).
 set hpm1 [expr {[llength $avoid] == 0 && [llength $rects] == 0}]
@@ -443,20 +456,10 @@ avoid_margin [get_pblocks pb_avoid] $avoid $margin}
     set_property USED_IN_SYNTHESIS false [get_files $ctcl]
 }
 
-# Tiles between the corners of a slice rectangle (also BRAM, DSP and interconnect columns);
-# used by the constraint file and by the check after routing.
-set rect_tiles_proc {proc rect_tiles {r} {
-    lassign [split $r :] a b
-    foreach c [list $a $b] { if {![llength [get_sites -quiet $c]]} { error "-avoid_rects: site $c does not exist on this device" } }
-    set ta [get_tiles -of_objects [get_sites $a]]; set tb [get_tiles -of_objects [get_sites $b]]
-    set x0 [expr {min([get_property GRID_POINT_X $ta], [get_property GRID_POINT_X $tb])}]
-    set x1 [expr {max([get_property GRID_POINT_X $ta], [get_property GRID_POINT_X $tb])}]
-    set y0 [expr {min([get_property GRID_POINT_Y $ta], [get_property GRID_POINT_Y $tb])}]
-    set y1 [expr {max([get_property GRID_POINT_Y $ta], [get_property GRID_POINT_Y $tb])}]
-    return [get_tiles -filter "GRID_POINT_X >= $x0 && GRID_POINT_X <= $x1 && GRID_POINT_Y >= $y0 && GRID_POINT_Y <= $y1"]
-}
-}
-eval $rect_tiles_proc
+# rect_tiles (tiles of a slice rectangle) and avoid_use (check after routing); the constraint
+# file gets its own copy of rect_tiles.
+source [file join $script_dir avoid_check.tcl]
+set rect_tiles_proc "[list proc rects_tiles {rects} [info body rects_tiles]]\n[list proc rect_tiles {r} [info body rect_tiles]]"
 if {[llength $rects]} {
     set ctcl [file join $proj_dir avoid_rects.tcl]
     set f [open $ctcl w]
@@ -524,40 +527,22 @@ if {$opt(build)} {
     puts "INFO: timing WNS $wns ns, WHS $whs ns"
     report_utilization -file $proj_dir/utilization.rpt
     if {[llength $avoid] || [llength $rects]} {
-        if {[llength $avoid]} {
+        if {[llength $check_rects]} {
+            # Report the use of the whole regions, but check only the rectangles.
+            avoid_use [get_tiles -of_objects [get_clock_regions $avoid]] $avoid region_use "INFO:   (not checked)"
+            set tiles [rects_tiles $check_rects]
+            set avoid $check_rects
+            set kind avoid_rects
+        } elseif {[llength $avoid]} {
             set tiles [get_tiles -of_objects [get_clock_regions $avoid]]
+            set kind avoid_regions
         } else {
-            set tiles {}
-            foreach r $rects { lappend tiles {*}[rect_tiles $r] }
+            set tiles [rects_tiles $rects]
             set avoid $rects
+            set kind avoid_rects
         }
-        set cells [get_cells -quiet -of_objects [get_sites -quiet -of_objects $tiles]]
-        foreach c [filter -quiet $cells {REF_NAME == BUFG_PS}] { puts "INFO:   PS clock buffer (fixed at the PS, not checked) $c [get_property LOC $c]" }
-        set cells [filter -quiet $cells {REF_NAME != BUFG_PS}]
-        # Only routing switches (PIPs) inside the regions use their configuration bits; nets that
-        # merely pass through on a long wire do not count.
-        set tset [dict create]
-        foreach t $tiles { dict set tset $t 1 }
-        set touch [filter -quiet [get_nets -quiet -of_objects [get_nodes -quiet -of_objects $tiles]] {TYPE != POWER && TYPE != GROUND}]
-        set ps_nets [filter -quiet $touch {TYPE == GLOBAL_CLOCK || NAME =~ */pl_clk_unbuffered* || NAME =~ */pl_resetn0*}]
-        set nets {}
-        set pips 0
-        foreach n [filter -quiet $touch {TYPE != GLOBAL_CLOCK && NAME !~ */pl_clk_unbuffered* && NAME !~ */pl_resetn0*}] {
-            # a PIP is named <tile>/<tile type>.<from>-><to>
-            set used {}
-            foreach p [get_pips -quiet -of_objects $n] {
-                set t [lindex [split $p /] 0]
-                if {[dict exists $tset $t]} { lappend used $t }
-            }
-            if {[llength $used]} {
-                lappend nets $n
-                incr pips [llength $used]
-                puts "INFO:   net $n uses [llength $used] PIPs in [lsort -unique $used]"
-            }
-        }
-        puts "INFO: avoid_regions: [llength $tiles] tiles, [llength $cells] cells, [llength $touch] nets touch $avoid, [llength $nets] use $pips PIPs there"
-        foreach n $ps_nets { puts "INFO:   clock or reset net of the PS (not checked) $n" }
-        if {[llength $cells] || [llength $nets]} { set avoid_failed 1 }
+        lassign [avoid_use $tiles $avoid $kind] n_cells n_nets
+        if {$n_cells || $n_nets} { set avoid_failed 1 }
     }
     set xsa $proj_dir/${design_name}_wrapper.xsa
     write_hw_platform -fixed -include_bit -force $xsa
