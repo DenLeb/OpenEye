@@ -210,6 +210,68 @@ class ConvPePsumReference(PePsumReference):
                 yield pass_idx, cl_x, cl_y, pe_x, pe_y
 
 
+class DwPePsumReference(ConvPePsumReference):
+    """Depthwise conv: like a conv whose filter f only uses channel f.
+
+    A PE holds the activations of used_channels channels (kernel row by kernel row, channels
+    innermost) and one weight per activation; psum address a belongs to channel a of the group.
+    Pass order, innermost first: channel group, x block, output y. Only MAC 0 computes: each weight
+    SPad word holds one weight in lane 0, the other lanes must be 0.
+    """
+
+    def __init__(self, oep, lpar, fmap, weights):
+        dw = np.asarray(weights, dtype=np.int64)  # [channel][kernel row][kernel column]
+        channels = dw.shape[0]
+        diagonal = np.zeros((channels, channels) + dw.shape[1:], dtype=np.int64)
+        diagonal[np.arange(channels), np.arange(channels)] = dw
+        super().__init__(oep, lpar, fmap, diagonal)
+        self.num_psums = int(lpar.used_channels)
+        self.filters_per_set = self.num_psums
+        self.first_filter_set, self.filter_sets = 0, 1  # the channel group selects the filters
+        self.num_passes = self.channel_groups * self.x_blocks * self.out_y
+
+    def computed_filters(self):
+        """Every transmission computes all filters."""
+        return np.ones(self.filters, dtype=bool)
+
+    def locate(self, pass_idx, cl_x, cl_y, pe_x, pe_y):
+        """Return (filter indices, channel indices, kernel column, out x, out y)."""
+        # With one filter set the pass order of the conv applies; the filters are the channels.
+        _, channels, kernel_col, out_x, out_y = super().locate(pass_idx, cl_x, cl_y, pe_x, pe_y)
+        channel_group = pass_idx % self.channel_groups
+        start = self.num_psums * (channel_group * self.kernels_per_cluster + pe_y % self.kernels_per_cluster)
+        return start + np.arange(self.num_psums), channels, kernel_col, out_x, out_y
+
+    def operands(self, pass_idx, cl_x, cl_y, pe_x, pe_y):
+        """Activations [n] and weight words [n][lane] (weight in lane 0) in the order the PE reads them."""
+        iacts, weights = super().operands(pass_idx, cl_x, cl_y, pe_x, pe_y)
+        stored_channels = int(self.lpar.used_channels)
+        # The conv weights hold the filter of each channel on the diagonal: channel i of the group, address i.
+        own = weights[np.arange(len(iacts)), np.arange(len(iacts)) % stored_channels]
+        words = np.zeros((len(iacts), int(self.oep.PARALLEL_MACS)), dtype=np.int64)
+        words[:, 0] = own
+        return iacts, words
+
+    def read_operands(self, pe, oep, num_iacts):
+        """Activations [n] and weight words [n][lane] from the SPads: one weight word per activation."""
+        macs = int(oep.PARALLEL_MACS)
+        iact_bits, wght_bits = int(oep.IACT_Bitwidth), int(oep.WGHT_Bitwidth)
+        iact_mem = pe.iact_data_SPad.ram.impl.mem
+        wght_mem = pe.weight_data_SPad.ram.impl.mem
+        iacts, weights = [], []
+        for i in range(num_iacts):
+            word = _ram_word(iact_mem[i])
+            iacts.append(None if word is None else _signed(word & ((1 << iact_bits) - 1), iact_bits))
+            word = _ram_word(wght_mem[i])
+            lanes = [None if word is None else (word >> (lane * wght_bits)) & ((1 << wght_bits) - 1) for lane in range(macs)]
+            weights.append([None if v is None else _signed(v, wght_bits) for v in lanes])
+        return iacts, weights
+
+    def describe(self, pass_idx, cl_x, cl_y, pe_x, pe_y):
+        """Describe what the PE computes, for error messages."""
+        return super().describe(pass_idx, cl_x, cl_y, pe_x, pe_y) + " (depthwise)"
+
+
 class DensePePsumReference(PePsumReference):
     """Dense: cluster column = filter block, cluster row and PE row = input channels.
 
@@ -296,7 +358,9 @@ def build_pe_psum_reference(oep, lpar, layer_name, dram, ref_results):
         reference_class = None
     elif "dense" in kind:
         reference_class = DensePePsumReference
-    elif "conv" in kind and "depthwise" not in kind:
+    elif "depthwise" in kind:
+        reference_class = DwPePsumReference
+    elif "conv" in kind:
         reference_class = ConvPePsumReference
     else:
         reference_class = None
@@ -503,9 +567,11 @@ def compare_pe_operands(dut, oep, reference, pass_idx):
         ref_iacts, ref_weights = reference.operands(*where)
         ref_iacts = [_signed(int(v) & ((1 << iact_bits) - 1), iact_bits) for v in ref_iacts]
         ref_weights = [[_signed(int(v) & ((1 << wght_bits) - 1), wght_bits) for v in row] for row in ref_weights]
-        iacts, weights = _read_pe_operands(
-            _get_pe(dut, cl_x, cl_y, pe_x, pe_y), oep, len(ref_iacts), reference.num_psums
-        )
+        pe = _get_pe(dut, cl_x, cl_y, pe_x, pe_y)
+        if hasattr(reference, "read_operands"):
+            iacts, weights = reference.read_operands(pe, oep, len(ref_iacts))
+        else:
+            iacts, weights = _read_pe_operands(pe, oep, len(ref_iacts), reference.num_psums)
         bit = (cl_x * oep.Clusters_Y + cl_y) * pes_per_cluster + pe_y * oep.PEs_X + pe_x
         started = compute[bit] == "1"
         if started and iacts == ref_iacts and weights == ref_weights:
@@ -529,7 +595,7 @@ def compare_pe_operands(dut, oep, reference, pass_idx):
             logger.error(
                 "    weight of iact %d, filter %d: Ref-Value: %d DUT-Value: %s",
                 i,
-                filters[addr],
+                filters[addr] if addr < len(filters) else -1,
                 ref_weights[i][addr],
                 "X" if value is None else value,
             )

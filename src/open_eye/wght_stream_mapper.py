@@ -479,7 +479,7 @@ class WghtStreamMapper(object):
 
         data_per_trans = math.floor(trans_bw / woh_bw)
         total_trans = math.floor(params.Wghts_per_PE / data_per_trans)
-        max_lines = math.ceil(layer_params.used_wght_per_PE / params.PARALLEL_MACS)
+        max_lines = layer_params.wght_words_per_PE(params)
         # Only the sparse format may drop zeros; in dense mode the position is the address.
         keep_zeros = (
             (not self.SKIP_ZERO_WORDS) or (layer_params.needed_wght_transmissions > 1) or (not params.SPARSITY_EN)
@@ -937,7 +937,10 @@ class DwWghtStreamMapper(WghtStreamMapper):
     def write_wght_data_storage(self, cl_x, cl_y, router):
         """Populate Depthwise Conv2D weight data SPAD from DRAM for a specific PE.
 
-        Depthwise weights are 3D: [channels][kernel_h][kernel_w]
+        Depthwise weights are 3D: [channel][kernel row][kernel column]. A PE gets the weights of its
+        kernel column for the channels of its group, kernel row by kernel row, channels innermost
+        (the order of its activations). Every activation has its own weight and only MAC 0 computes,
+        so each word holds one weight in lane 0; the other lanes are 0.
 
         Args:
             cl_x (int): Cluster X coordinate
@@ -948,97 +951,43 @@ class DwWghtStreamMapper(WghtStreamMapper):
             list: Weight data SPAD as 3D array [words][parallel_macs][value, overhead]
 
         """
-        layer_repetition = self.layer_repetition
         layer_params = self.layer_params
         params = self.params
-        dram = self.dram_weights
+        dram = np.asarray(self.dram_weights)
 
         parallel_macs = int(params.PARALLEL_MACS)
         total_words = int(params.Wghts_per_PE / parallel_macs)
         spad_storage = [[[0, 0] for _ in range(parallel_macs)] for _ in range(total_words)]
-        amount_of_words = math.ceil(layer_params.used_wght_per_PE / parallel_macs)
-        if amount_of_words <= 0:
-            return spad_storage
+        words = layer_params.wght_words_per_PE(params)
+        if words > total_words:
+            raise ValueError(
+                f"Layer '{layer_params.layer_name}': a PE needs {words} depthwise weight words, but its SPad has "
+                f"{total_words} (WGHT_PER_PE / PARALLEL_MACS)."
+            )
 
-        overhead_counter = 0
-        kernel_x = 0
-
-        in_channels = layer_params.input_shape[3]
-        iact_trans = layer_params.iact_transmissions_pe
+        # Channel group of this transmission and PE row: full groups of used_channels, like the
+        # activations. Channels behind the last one (padded group) get weight 0.
         kernels_per_cluster = layer_params.kernel_per_pe_cluster
-        rep_mod = layer_repetition % iact_trans
-        channels_per_trans_ceil = math.ceil(in_channels / iact_trans)
-        channels_per_trans_floor = int(in_channels / iact_trans)
+        rep_mod = self.layer_repetition % layer_params.iact_transmissions_pe
+        used_channels = int(layer_params.used_channels)
+        first_channel = used_channels * (rep_mod * kernels_per_cluster + router % kernels_per_cluster)
+        kernel_col = int((cl_y % layer_params.used_Y_cluster) * params.PEs_Y + (router % layer_params.kernel_size[0]))
 
-        # Calculate starting channel index for this transmission and router
-        channel = int(
-            rep_mod * channels_per_trans_ceil
-            + math.ceil(math.ceil((router % kernels_per_cluster) * in_channels / iact_trans / kernels_per_cluster))
-        )
-        channel_offset = channel
-        channel_limit = int(1 + channels_per_trans_floor + rep_mod * channels_per_trans_ceil)
-        used_channels_end = int(layer_params.used_channels + channel_offset)
-
-        kernel_row = int((cl_y % layer_params.used_Y_cluster) * params.PEs_Y + (router % layer_params.kernel_size[0]))
-        spad_position = 0
-
-        if isinstance(dram, np.ndarray) and dram.ndim == 3:
-            d0, d1, d2 = dram.shape
-            valid_kr = 0 <= kernel_row < d2
-            dram_kr = dram[:, :, kernel_row] if valid_kr else None
-
-            for _ in range(amount_of_words):
-                for _ in range(parallel_macs):
-                    if channel != channel_limit:
-                        w_idx = spad_position // parallel_macs
-                        m_idx = spad_position % parallel_macs
-                        if valid_kr and (0 <= channel < d0) and (0 <= kernel_x < d1):
-                            val = int(dram_kr[channel, kernel_x])
-                            spad_storage[w_idx][m_idx][0] = val
-                            if val == 0:
-                                overhead_counter += 1
-                            else:
-                                spad_storage[w_idx][m_idx][1] = overhead_counter
-                                spad_position += 1
-                                overhead_counter = 0
-                        else:
-                            spad_storage[w_idx][m_idx][0] = 0
-                            spad_position += 1
-
-                        channel += 1
-                        spad_position += spad_position % parallel_macs
-
-                        if channel == used_channels_end:
-                            channel = channel_offset
-                            kernel_x += 1
-
-            return spad_storage
-
-        for _ in range(amount_of_words):
-            for _ in range(parallel_macs):
-                if channel != channel_limit:
-                    w_idx = spad_position // parallel_macs
-                    m_idx = spad_position % parallel_macs
-                    try:
-                        val = int(dram[channel][kernel_x][kernel_row])
-                        spad_storage[w_idx][m_idx][0] = val
-                        if val == 0:
-                            overhead_counter += 1
-                        else:
-                            spad_storage[w_idx][m_idx][1] = overhead_counter
-                            spad_position += 1
-                            overhead_counter = 0
-                    except IndexError:
-                        spad_storage[w_idx][m_idx][0] = 0
-                        spad_position += 1
-
-                    channel += 1
-                    spad_position += spad_position % parallel_macs
-
-                    if channel == used_channels_end:
-                        channel = channel_offset
-                        kernel_x += 1
-
+        channels, kernel_rows, kernel_cols = dram.shape
+        overhead_counter = 0
+        position = 0
+        for word in range(words):
+            kernel_row, offset = divmod(word, used_channels)
+            channel = first_channel + offset
+            val = 0
+            if channel < channels and kernel_row < kernel_rows and kernel_col < kernel_cols:
+                val = int(dram[channel, kernel_row, kernel_col])
+            if val == 0 and params.SPARSITY_EN:
+                overhead_counter += 1
+                continue
+            spad_storage[position][0] = [val, overhead_counter]
+            position += 1
+            overhead_counter = 0
         return spad_storage
 
     def write_wght_addr_storage(self, cl_x, cl_y, router, data_spad):

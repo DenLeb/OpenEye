@@ -30,7 +30,7 @@ def run_cluster_simulation(**kwargs):
     # Generate just the PE headers, without touching shared RTL timestamps.
     # Case-local copies also replace headers left by the former runner.
     for suffix in ("_PE", "_PE_cluster"):
-        vh_file_creator.create_vh_file(SimpleNamespace(**config),
+        vh_file_creator.create_vh_file(SimpleNamespace(**{"USE_DSP": 0, **config}),
             str(case_dir / f"parameters{suffix}.vh"), toplevel="PE_cluster")
     headers = [case_dir / "parameters_PE.vh", case_dir / "parameters_PE_cluster.vh"]
     digest = hashlib.sha256()

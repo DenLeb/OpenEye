@@ -845,6 +845,8 @@ module PE #(
   for (pmc = 0; pmc < PARALLEL_MACS; pmc=pmc+1) begin
     // Multiplier inputs: weights go to factor 1, iact goes to factor 2
     // Approach 3: in systolic mode use the pass-through value instead of the SPad pipeline
+    // Depthwise: the mapper puts one weight per word into lane 0 and 0 into the other lanes, so
+    // only MAC 0 contributes.
     assign mult_fac_1[pmc] = wght_data_spad_pay[pmc];
     // Approach 3: in systolic mode use the pass-through value instead of the SPad pipeline
     assign mult_fac_2[pmc] = ((SYSTOLIC_GEMM_EN != 0) && iact_pass_enable_i) ? iact_pass_data_i : iact_data_current_3;
@@ -1840,12 +1842,16 @@ module PE #(
             end else begin
               wght_filter <= wght_filter + PARALLEL_MACS;
             end
-            if (dw_mode_w) begin
-              wght_filter <= wght_filter + PARALLEL_MACS;
-              iact_data_SPad_addr <= iact_data_SPad_addr + 1;
-            end
             for (mac_i = 0; mac_i < PARALLEL_MACS; mac_i=mac_i+1) begin
               psum_spad_addr_mem[mac_i] <= mac_i[PSUM_ADDR_BITWIDTH-1:0];
+            end
+            // Depthwise: one iact and one weight per cycle, all MACs use the psum of the channel
+            if (dw_mode_w) begin
+              wght_filter <= wght_filter + 1'b1;
+              iact_data_SPad_addr <= iact_data_SPad_addr + 1;
+              for (mac_i = 0; mac_i < PARALLEL_MACS; mac_i=mac_i+1) begin
+                psum_spad_addr_mem[mac_i] <= 0;
+              end
             end
           end
 
@@ -1902,7 +1908,7 @@ module PE #(
               iact_data_SPad_addr  <= iact_data_SPad_addr + 1;
               mux_iact_ready       <= 0;
               for (mac_i = 0; mac_i < PARALLEL_MACS; mac_i=mac_i+1) begin
-                psum_spad_addr_mem[mac_i] <= mac_i[PSUM_ADDR_BITWIDTH-1:0];
+                psum_spad_addr_mem[mac_i] <= dw_mode_w ? {PSUM_ADDR_BITWIDTH{1'b0}} : mac_i[PSUM_ADDR_BITWIDTH-1:0];
               end
             end
 
@@ -1910,7 +1916,7 @@ module PE #(
             // Completion: all iact data words processed
             // ---------------------------------------------------------------
 
-            wght_filter <= wght_filter + PARALLEL_MACS;
+            wght_filter <= dw_mode_w ? wght_filter + 1'b1 : wght_filter + PARALLEL_MACS;
             if ((wght_filter_ext >= filters_ext - PARALLEL_MACS) | dw_mode_w) begin
               if (!dw_mode_w) begin
                 wght_filter <= 0;
@@ -1937,12 +1943,13 @@ module PE #(
             end
             if (computing) begin
               for (mac_i = 0; mac_i < PARALLEL_MACS; mac_i=mac_i+1) begin
-                psum_spad_addr_mem[mac_i]  <= psum_spad_addr_mem[PARALLEL_MACS-1] + 1'b1 + mac_i[PSUM_ADDR_BITWIDTH-1:0];
+                psum_spad_addr_mem[mac_i]  <= dw_mode_w ? psum_spad_addr_mem[0] + 1'b1 :
+                                              psum_spad_addr_mem[PARALLEL_MACS-1] + 1'b1 + mac_i[PSUM_ADDR_BITWIDTH-1:0];
               end
             end
-            if (wght_filter == PARALLEL_MACS) begin
+            if (dw_mode_w ? (wght_filter == 1) : (wght_filter == PARALLEL_MACS)) begin
               for (mac_i = 0; mac_i < PARALLEL_MACS; mac_i=mac_i+1) begin
-                psum_spad_addr_mem[mac_i] <= mac_i[PSUM_ADDR_BITWIDTH-1:0];
+                psum_spad_addr_mem[mac_i] <= dw_mode_w ? {PSUM_ADDR_BITWIDTH{1'b0}} : mac_i[PSUM_ADDR_BITWIDTH-1:0];
               end
             end
 

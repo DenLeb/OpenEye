@@ -178,7 +178,7 @@ class DWMapper(LayerMapper):
                 "choose_iact_buffer_input": int(layer_params.choose_iact_storage_input),
                 "needed_psum_storage_cycles_reg": 1,
                 "iact_channel_max_cycles": 1,
-                "used_wght_per_PE": math.ceil(layer_params.used_wght_per_PE / params.PARALLEL_MACS),
+                "used_wght_per_PE": layer_params.wght_words_per_PE(params),
                 "filters": int(layer_params.used_channels),
                 "needed_y_cls_reg": int(layer_params.used_Y_cluster),
                 "needed_iact_cycles_reg": int(layer_params.needed_Iact_writes),

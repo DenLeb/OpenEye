@@ -321,20 +321,13 @@ async def compare_stream_Conv(
 async def compare_stream_Dw(
     ptp, dut, layer_number, layer_repetition, layer_parameters, oep, les, dram, login_level, output_order, rel_layers
 ):
-    """Compare depthwise convolution layer output stream with expected results."""
-    await _compare_stream_spatial(
-        ptp,
-        dut,
-        layer_number,
-        layer_repetition,
-        layer_parameters,
-        oep,
-        les,
-        dram,
-        login_level,
-        output_order,
-        rel_layers,
-        x_wrap_limit=layer_parameters.psum_size_x,
+    """Compare depthwise convolution layer output stream with expected results.
+
+    The output has the same layout as for a convolution: every row is sent in blocks up to
+    iact_x_add_up, also if psum_size_x is smaller.
+    """
+    await compare_stream_Conv(
+        ptp, dut, layer_number, layer_repetition, layer_parameters, oep, les, dram, login_level, output_order, rel_layers
     )
 
 

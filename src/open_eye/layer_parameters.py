@@ -303,6 +303,10 @@ class LayerParameters:
             elif kernels >= 4:
                 kernels = 4 * (kernels // 4)
             self.different_kernels_per_calculation = min(kernels, math.ceil(self.filters / 4))
+            if "depthwise" in self.layer_name:
+                # A kernel block would need other channels, i.e. other iacts than its neighbors; all
+                # clusters get the same iacts, so the clusters that are not needed stay unused.
+                self.different_kernels_per_calculation = 1
             if self.different_kernels_per_calculation == 3 and (
                 self.rel_layers["Next_Layer"][self.layer_name] or self._wants_quantized_output(params)
             ):
@@ -463,6 +467,10 @@ class LayerParameters:
                 clusters_x * self.needed_cluster_rows,
                 self.available_X_Cluster_Packages // self.different_kernels_per_calculation,
             )
+        elif "depthwise" in self.layer_name:
+            # Depthwise reads the psums out after every channel group; a surplus cluster would only
+            # repeat x positions that are never read, so it stays unused.
+            self.reserved_clusters = self.needed_clusters
         else:
             self.reserved_clusters = self.needed_clusters + (self.needed_clusters % clusters_x)
         if packages_y >= self.needed_cluster_rows:
@@ -735,7 +743,7 @@ class LayerParameters:
             self.used_channels = 1 << (raw_channels.bit_length() - 1)
 
         self.used_channels = min(self.channels, self.used_channels, 8)
-        if self.used_channels > 1 and "depthwise" not in self.layer_name:
+        if self.used_channels > 1:
             # The iact buffer stores channels in pairs, so an odd count is padded by one.
             self.used_channels += self.used_channels % 2
         self.channel_div_trans = math.ceil(self.used_channels / params.MAX_CHANNELS_IACT_GLB)
@@ -779,6 +787,8 @@ class LayerParameters:
             parts_per_row = self.iact_x_line_repetitions  # rounded up to a multiple of the rows of a package
         spatial_refreshes = math.ceil(self.output_shape[2] * parts_per_row)
         filter_passes = math.ceil(math.ceil(self.filters / self.different_kernels_per_calculation) / self.used_psum_per_PE)
+        if "depthwise" in self.layer_name:
+            filter_passes = 1  # the channel group selects the filters
         self.Used_refreshes = math.ceil(self.iact_transmissions_pe * spatial_refreshes * filter_passes)
 
     def calculate_single_cluster_computation(self, params):
@@ -1012,7 +1022,7 @@ class LayerParameters:
         )
         self.trans_cycles_wght = (
             self.needed_wght_transmissions
-            * math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
+            * self.wght_words_per_PE(params)
             * math.ceil(params.NUM_GLB_WGHT * params.Clusters * params.WGHT_Trans_Bitwidth / params.DMA_BITWIDTH)
         )
 
@@ -1048,9 +1058,8 @@ class LayerParameters:
 
         self.diff_iact_layer = math.ceil(self.input_shape[3] / self.used_channels)
         self._set_iact_group_rotation(params)
-        if not is_depthwise:
-            # Channels the hardware processes: always full groups of used_channels.
-            self.padded_channels = self.diff_iact_layer * self.used_channels
+        # Channels the hardware processes: always full groups of used_channels (zeros behind the last).
+        self.padded_channels = self.diff_iact_layer * self.used_channels
         next_layers = self.rel_layers["Next_Layer"][self.layer_name]
         if next_layers:
             if is_depthwise:
@@ -1118,8 +1127,9 @@ class LayerParameters:
         wght_denom = self.used_channels if is_depthwise else self.used_psum_per_PE
         self.needed_wght_cycles = math.ceil(self.filters / (wght_denom * self.different_kernels_per_calculation))
         # The hardware always steps by full filter sets, also if the last one is only partly used.
+        # Depthwise: one filter per channel, the padded channels are unused filters.
         self.filter_slots = (
-            self.filters
+            self.padded_channels
             if is_depthwise
             else self.needed_wght_cycles * self.used_psum_per_PE * self.different_kernels_per_calculation
         )
@@ -1191,6 +1201,16 @@ class LayerParameters:
         self.output_logger()
 
     # === Tiling ===
+
+    def wght_words_per_PE(self, params):
+        """Words in the weight SPad of a PE for one load.
+
+        A word holds PARALLEL_MACS weights. Depthwise uses one weight per word (lane 0, the other
+        lanes are 0), because every activation has its own weight and only MAC 0 computes.
+        """
+        if "depthwise" in self.layer_name:
+            return int(self.used_wght_per_PE)
+        return math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
 
     def for_transmission(self, layer_repetition):
         """Parameters of one transmission: the tile if the layer is tiled, else the layer itself."""
@@ -1292,7 +1312,7 @@ class LayerParameters:
         of all input channels. Returns the (first set, sets) of every part, or None.
         """
         capacity = 1 << params.BUFFER_WIDTH_WGHT
-        words_per_load = math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
+        words_per_load = self.wght_words_per_PE(params)
         words = self.needed_wght_transmissions * words_per_load
         if words <= capacity:
             return None
@@ -1338,6 +1358,14 @@ class LayerParameters:
         if not params.SERIAL or "depthwise" in self.layer_name or self.gemm_mode:
             if params.SERIAL:
                 self._split_filter_sets(params, 1)  # raises if the weights do not fit
+            if params.SERIAL and "depthwise" in self.layer_name:
+                # Depthwise is not tiled yet: all results must fit into the psum buffer.
+                needed = self.psum_size_y * self.iact_x_line_repetitions * self.filter_slots
+                if needed > 1 << params.BUFFER_WIDTH_PSUM:
+                    raise ValueError(
+                        f"Layer '{self.layer_name}' needs {needed} psum addresses, but there are only "
+                        f"{1 << params.BUFFER_WIDTH_PSUM}; depthwise layers are not tiled. Increase BUFFER_WIDTH_PSUM."
+                    )
             return
         total_sets = self.needed_psum_transmissions if self.fully_connected else self.needed_wght_cycles
         rows = 1 if self.fully_connected else self.psum_size_y
