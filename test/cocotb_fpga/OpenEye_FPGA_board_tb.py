@@ -24,6 +24,9 @@ Environment:
     OPENEYE_BOARD_GAP_SEED   seed of the gaps (default 1)
     OPENEYE_BOARD_LAYER_GAP  idle cycles between the streams (default 0: back to back)
     OPENEYE_BOARD_TIMEOUT_US time limit of one inference (default 20000)
+    OPENEYE_BOARD_REF        reference file instead of dma_stream_ref.txt of the last layer: one binary
+                             word per line, '-' marks bits that are not compared (undefined bytes of
+                             a quantized output); written by dse/openeye_dse/streams.py as board_ref.txt
     OPENEYE_BOARD_SNAP_STATE debugging: main FSM state (e.g. 7, START_CONVERTER); at each entry the
                              signals of the top level are recorded, and the test reports those that
                              differ between the first two inferences
@@ -39,14 +42,15 @@ from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge, SimTimeoutError, 
 CLK_NS = 10
 
 
-def load_streams(demo, layers):
-    """Input streams of all layers and the expected output of the last one."""
+def load_streams(demo, layers, ref_file=None):
+    """Input streams of all layers and the expected output of the last one as (value, mask) pairs."""
     streams = []
     for layer in layers:
         with open(os.path.join(demo, f"layer_{layer}", "dma_stream_input.txt")) as f:
             streams.append([int(x) for x in f.read().split()])
-    with open(os.path.join(demo, f"layer_{layers[-1]}", "dma_stream_ref.txt")) as f:
-        ref = [int(x, 2) for x in f.read().split()]
+    with open(ref_file or os.path.join(demo, f"layer_{layers[-1]}", "dma_stream_ref.txt")) as f:
+        ref = [(int(x.replace("-", "0"), 2), int("".join("0" if c == "-" else "1" for c in x), 2))
+               for x in f.read().split()]
     return streams, ref
 
 
@@ -129,7 +133,7 @@ async def board_like(dut):
     layer_gap = int(os.environ.get("OPENEYE_BOARD_LAYER_GAP", "0"))
     timeout_us = int(os.environ.get("OPENEYE_BOARD_TIMEOUT_US", "20000"))
     snap_state = os.environ.get("OPENEYE_BOARD_SNAP_STATE")
-    streams, ref = load_streams(demo, layers)
+    streams, ref = load_streams(demo, layers, os.environ.get("OPENEYE_BOARD_REF") or None)
 
     cocotb.start_soon(Clock(dut.clk_i, CLK_NS, unit="ns").start())
     dut.rst_ni.value = 0
@@ -163,12 +167,12 @@ async def board_like(dut):
                            f"fsm_cycle {int(dut.fsm_cycle.value)}")
         if monitor is not None:
             monitor.cancel()
-        errors = sum(1 for a, b in zip(out, ref) if a != b) + abs(len(out) - len(ref))
+        errors = sum(1 for a, (b, m) in zip(out, ref) if (a ^ b) & m) + abs(len(out) - len(ref))
         dut._log.info("run %d: %d words out, %d errors, %d ns",
                       run, len(out), errors, cocotb.utils.get_sim_time("ns") - start)
         shown = 0
-        for k, (a, b) in enumerate(zip(out, ref)):
-            if a != b and shown < 4:
+        for k, (a, (b, m)) in enumerate(zip(out, ref)):
+            if (a ^ b) & m and shown < 4:
                 dut._log.info("  word %d: %016x, expected %016x", k, a, b)
                 shown += 1
         failed += errors != 0

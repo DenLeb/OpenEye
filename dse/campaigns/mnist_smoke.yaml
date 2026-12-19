@@ -1,0 +1,17 @@
+# Small campaign: 4 configurations x 3 boards x 2 clocks x 2 nets.
+name: mnist_smoke
+base: {CLUSTER_ROWS: 1, CLUSTER_COLUMNS: 1, NUM_GLB_IACT: 1, NUM_GLB_PSUM: 4, NUM_GLB_WGHT: 3,
+       PARALLEL_MACS: 1, PSUM_ROTATION: 0, QUANT_AMOUNT: 1024, SPARSITY_EN: 0, DMA_BITWIDTH: 64}
+grid: {CLUSTER_ROWS: [1, 2], PARALLEL_MACS: [1, 2]}
+extra: []
+boards: [zcu104, kv260, te0865]
+mhz: [100, 200]
+nets:
+  - {name: mnist, env: {LAYER: MNIST}, layers: [conv2d, conv2d_1, conv2d_2, dense]}
+  - {name: conv16, env: {LAYER: Convolution_Single, INPUT_SIZE_X: 16, INPUT_SIZE_Y: 16, NUM_FILTERS: 16, QUANTIZE_OUTPUT: 1}}
+seed: 1
+bench: {correctness_runs: 10, loop_seconds: 10, idle_seconds: 5}
+limits: {builds: 12, sims: 24, sim_timeout_min: 120, build_jobs: 8}
+sim: {isolated: true, chained: true, board_tb: true}
+test_timing_failed: true
+keep_projects: false

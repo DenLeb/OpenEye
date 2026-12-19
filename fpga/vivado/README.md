@@ -10,7 +10,7 @@ vivado -mode batch -source fpga/vivado/create_project.tcl \
 
 Without `-dir` the project is created in the current directory. `-build 1` also runs synthesis,
 implementation, the bitstream and the XSA, and fails on negative setup or hold slack. Further options
-(`-ila`, `-firewall`, `-avoid_regions`, `-ps_if_regions`, `-ip KEY=VALUE`, ...) are described at the
+(`-pl_mhz`, `-ila`, `-firewall`, `-avoid_regions`, `-ps_if_regions`, `-avoid_rects`, `-ip KEY=VALUE`, ...) are described at the
 top of the script.
 
 | Board | Part | Notes |
@@ -20,7 +20,9 @@ top of the script.
 | `kv260` | xck26-sfvc784-2LV-c | board preset with the KV260 carrier; ILA off by default |
 
 Address map: OpenEye configuration registers at `0xA0000000`, AXI DMA at `0xA0010000`
-(firewall control at `0xB0000000` with `-firewall 1`). The PL clock is `pl_clk0` at 100 MHz.
+(firewall control at `0xB0000000` with `-firewall 1`). The PL clock is `pl_clk0` at 100 MHz by default (`-pl_mhz`; ZCU104 and KV260 reach 187.5 MHz instead of 200).
+
+Bring-up notes of all three boards (faults, streams, power sensors, Vitis scripts, results): `fpga/BOARD_BRINGUP.md`.
 
 Use bitstreams with IP version 1.2 or later: earlier versions lose or repeat a DMA word when the
 stream of the next layer follows directly, so nets with several layers fail on the board.

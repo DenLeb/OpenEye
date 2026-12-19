@@ -1,0 +1,31 @@
+# Copy to boards.local.yaml (gitignored) and fill in the JTAG cable serials and UARTs.
+site:
+  ip_repo: /home/lebold/work/ip_repo                  # contains open_eye_mt_1.0
+  vivado: /eda/Xilinx_new/Vivado/2025.2/2025.2/Vivado/bin/vivado
+  xsdb: /eda/Xilinx_new/Vivado/2025.2/2025.2/Vitis/bin/xsdb
+  vitis: /eda/Xilinx_new/Vivado/2025.2/2025.2/Vitis/bin/vitis
+  vitis_ws: /home/lebold/work/vitis_openeye           # platforms plat_<platform>, apps app_dse_<platform>
+  out_dir: /home/lebold/work/dse_runs
+boards:
+  zcu104:
+    cable: "<JTAG serial>"
+    uart: /dev/ttyUSB1
+    platform: zcu104
+    build_flags: []
+    fsbl_wait_ms: 8000
+    unsafe_dap: false
+  kv260:
+    cable: "<JTAG serial>"
+    uart: /dev/ttyUSB4
+    platform: kv260
+    build_flags: []
+    fsbl_wait_ms: 8000
+    unsafe_dap: false
+  te0865:
+    cable: "<JTAG serial>"
+    uart: /dev/ttyUSB5
+    platform: te0865_avoid                             # platform without HPM1, fits the -avoid_* builds
+    build_flags: [-avoid_regions, "X1Y1,X1Y2", -ps_if_regions, "X1Y0,X2Y0"]
+    fsbl_wait_ms: 15000
+    sample_ms: 100                                     # LTM4700 updates READ_POUT about every 70 ms
+    unsafe_dap: true                                   # never read PL addresses through the DAP

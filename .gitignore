@@ -317,3 +317,6 @@ yosys/runs/
 
 # Host build of the artifact runtime (fpga/sw/runtime/Makefile)
 fpga/sw/runtime/test_runtime_host
+
+# DSE: local board settings (JTAG serials)
+dse/boards.local.yaml

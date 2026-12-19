@@ -15,6 +15,7 @@
 #   -ip_repo <dir>   directory that contains the packaged OpenEye IP (default: $OPENEYE_IP_REPO)
 #   -dir <dir>       parent directory of the project (default: current directory)
 #   -name <name>     project name (default: openeye_<board>)
+#   -pl_mhz <MHz>    frequency of pl_clk0, the clock of the whole PL (default: 100)
 #   -ila 0|1         add the debug cores (default: 1, except kv260: 0, too few BRAMs)
 #   -firewall 0|1    put an AXI Firewall (MI side) between HPM0 and the register interconnect
 #                    (default: 0). If the DMA or OpenEye does not answer a register access,
@@ -27,15 +28,20 @@
 #                    none). Nothing is placed there and the routing of the PL stays outside
 #                    (pblock with CONTAIN_ROUTING); after routing the script checks that no
 #                    net uses a wire in these regions. For a device with faulty configuration
-#                    memory (te0865 board 251633009047A: X1Y1 and X1Y2, found by readback 2026-12-18).
+#                    memory (te0865 board in use: X1Y1 and X1Y2, found by readback 2026-12-18).
 #                    HPM1 is left out then: its PL pins are in X1Y1/X1Y2 of the xczu19eg, and only
 #                    the firewall uses it (so not together with -firewall 1). pl_clk0, pl_resetn0
 #                    and their BUFG_PS sit at the PS and are only reported.
 #   -ps_if_regions <list>
-#                    with -avoid_regions: clock regions for the logic at the PS ports (register
+#                    with -avoid_regions or -avoid_rects: clock regions for the logic at the PS ports (register
 #                    interconnect, SmartConnect, DMA, reset), e.g. X1Y0,X2Y0 on the xczu19eg,
 #                    where HPM0 and HP0 enter the PL. Without it the router may take the PS nets
 #                    through an avoided region, because nets to the PS are not contained.
+#   -avoid_rects <list>
+#                    slice rectangles to keep free instead of whole clock regions, comma
+#                    separated, e.g. SLICE_X22Y86:SLICE_X41Y103,SLICE_X22Y116:SLICE_X41Y133 (te0865). All
+#                    tiles between the corners (also BRAM, DSP and routing) are avoided; checked
+#                    after routing like -avoid_regions. Not together with -avoid_regions.
 #   -avoid_margin <rows>
 #                    with -avoid_regions: slice rows (BRAM/DSP scaled) next to an avoided region
 #                    above or below that stay out of the pblocks too (default: 0). On the te0865,
@@ -49,7 +55,7 @@
 # bare-metal application in fpga/sw finds the same xparameters. Address map:
 #   0xA000_0000  OpenEye configuration registers
 #   0xA001_0000  AXI DMA (simple mode, 64-bit streams, reads and writes DDR via HP0)
-# Clock: pl_clk0 at 100 MHz for the whole PL.
+# Clock: pl_clk0 at -pl_mhz (default 100 MHz) for the whole PL.
 
 set script_dir [file dirname [file normalize [info script]]]
 
@@ -58,7 +64,7 @@ set script_dir [file dirname [file normalize [info script]]]
 # ---------------------------------------------------------------------------
 proc usage {msg} {
     puts "ERROR: $msg"
-    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_margin rows\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
+    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
     exit 1
 }
 
@@ -67,11 +73,13 @@ set board [lindex $argv 0]
 set opt(ip_repo) [expr {[info exists ::env(OPENEYE_IP_REPO)] ? $::env(OPENEYE_IP_REPO) : ""}]
 set opt(dir)     [pwd]
 set opt(name)    "openeye_$board"
+set opt(pl_mhz)  100
 set opt(ila)     [expr {$board eq "kv260" ? 0 : 1}]
 set opt(firewall) 0
 set opt(avoid_regions) ""
 set opt(ps_if_regions) ""
 set opt(avoid_margin) 0
+set opt(avoid_rects) ""
 set opt(build)   0
 set opt(jobs)    16
 set opt(force)   0
@@ -82,7 +90,7 @@ while {[llength $rest] > 0} {
     set key [lindex $rest 0]
     switch -- $key {
         -force { set opt(force) 1; set rest [lrange $rest 1 end]; continue }
-        -ip_repo - -dir - -name - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_margin - -build - -jobs {
+        -ip_repo - -dir - -name - -pl_mhz - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -avoid_margin - -build - -jobs {
             if {[llength $rest] < 2} { usage "$key needs a value" }
             set opt([string range $key 1 end]) [lindex $rest 1]
         }
@@ -107,14 +115,19 @@ foreach cr $avoid {
     if {![regexp {^X\d+Y\d+$} $cr]} { usage "-avoid_regions: $cr is no clock region (XnYm)" }
 }
 set psif [lsearch -all -inline -not -exact [split [string map {" " ""} $opt(ps_if_regions)] ,] ""]
-if {[llength $psif] && ![llength $avoid]} { usage "-ps_if_regions needs -avoid_regions" }
+if {[llength $psif] && ![llength $avoid] && $opt(avoid_rects) eq ""} { usage "-ps_if_regions needs -avoid_regions or -avoid_rects" }
 foreach cr $psif {
     if {[lsearch -exact $avoid $cr] >= 0} { usage "-ps_if_regions: $cr is avoided" }
 }
+set rects [lsearch -all -inline -not -exact [split [string map {" " ""} $opt(avoid_rects)] ,] ""]
+foreach r $rects {
+    if {![regexp {^SLICE_X\d+Y\d+:SLICE_X\d+Y\d+$} $r]} { usage "-avoid_rects: $r is no slice rectangle (SLICE_XaYb:SLICE_XcYd)" }
+}
+if {[llength $rects] && [llength $avoid]} { usage "-avoid_rects and -avoid_regions exclude each other" }
 # HPM1 carries only the registers of the firewall; without the firewall the register
 # interconnect gets it as a second, unused master port (as in mt_open_eye_zu19eg).
-set hpm1 [expr {[llength $avoid] == 0}]
-if {$opt(firewall) && !$hpm1} { usage "-firewall 1 needs HPM1, which -avoid_regions leaves out" }
+set hpm1 [expr {[llength $avoid] == 0 && [llength $rects] == 0}]
+if {$opt(firewall) && !$hpm1} { usage "-firewall 1 needs HPM1, which -avoid_regions/-avoid_rects leave out" }
 
 # ---------------------------------------------------------------------------
 # Boards
@@ -142,7 +155,7 @@ switch -- $board {
 }
 
 # Settings of the PS that the PL side needs, on every board: two master ports for the
-# registers, HP0 for the DMA, all 128 bit wide, and the 100 MHz PL clock.
+# registers, HP0 for the DMA, all 128 bit wide, and the PL clock (-pl_mhz).
 set ps_pl_side [list \
     CONFIG.PSU__USE__M_AXI_GP0 {1} \
     CONFIG.PSU__USE__M_AXI_GP1 [expr {$hpm1 ? 1 : 0}] \
@@ -151,7 +164,7 @@ set ps_pl_side [list \
     CONFIG.PSU__MAXIGP0__DATA_WIDTH {128} \
     CONFIG.PSU__SAXIGP2__DATA_WIDTH {128} \
     CONFIG.PSU__FPGA_PL0_ENABLE {1} \
-    CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ {100} \
+    CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ $opt(pl_mhz) \
 ]
 if {$hpm1} { lappend ps_pl_side CONFIG.PSU__MAXIGP1__DATA_WIDTH {128} }
 
@@ -430,6 +443,65 @@ avoid_margin [get_pblocks pb_avoid] $avoid $margin}
     set_property USED_IN_SYNTHESIS false [get_files $ctcl]
 }
 
+# Tiles between the corners of a slice rectangle (also BRAM, DSP and interconnect columns);
+# used by the constraint file and by the check after routing.
+set rect_tiles_proc {proc rect_tiles {r} {
+    lassign [split $r :] a b
+    foreach c [list $a $b] { if {![llength [get_sites -quiet $c]]} { error "-avoid_rects: site $c does not exist on this device" } }
+    set ta [get_tiles -of_objects [get_sites $a]]; set tb [get_tiles -of_objects [get_sites $b]]
+    set x0 [expr {min([get_property GRID_POINT_X $ta], [get_property GRID_POINT_X $tb])}]
+    set x1 [expr {max([get_property GRID_POINT_X $ta], [get_property GRID_POINT_X $tb])}]
+    set y0 [expr {min([get_property GRID_POINT_Y $ta], [get_property GRID_POINT_Y $tb])}]
+    set y1 [expr {max([get_property GRID_POINT_Y $ta], [get_property GRID_POINT_Y $tb])}]
+    return [get_tiles -filter "GRID_POINT_X >= $x0 && GRID_POINT_X <= $x1 && GRID_POINT_Y >= $y0 && GRID_POINT_Y <= $y1"]
+}
+}
+eval $rect_tiles_proc
+if {[llength $rects]} {
+    set ctcl [file join $proj_dir avoid_rects.tcl]
+    set f [open $ctcl w]
+    puts $f "# Keep the PL out of the slice rectangles $rects (create_project.tcl -avoid_rects)"
+    puts $f "set rects {$rects}"
+    puts $f "set psif {$psif}"
+    puts $f $rect_tiles_proc
+    puts $f {set all {}
+foreach cr [get_clock_regions] { lappend all CLOCKREGION_[get_property NAME $cr]:CLOCKREGION_[get_property NAME $cr] }
+create_pblock pb_avoid
+add_cells_to_pblock [get_pblocks pb_avoid] [get_cells -filter {NAME !~ *zynq_ultra_ps_e_0} open_eye_bd_i/*]
+resize_pblock [get_pblocks pb_avoid] -add $all
+foreach r $rects {
+    set sites [get_sites -quiet -of_objects [rect_tiles $r] -filter {SITE_TYPE =~ SLICE* || SITE_TYPE =~ RAMB* || SITE_TYPE =~ DSP* || SITE_TYPE =~ URAM*}]
+    set_property PROHIBIT true $sites
+    foreach type {SLICE RAMB18 RAMB36 DSP48E2 URAM288} {
+        set x0 1000000; set x1 -1; set y0 1000000; set y1 -1
+        foreach st [filter -quiet $sites "NAME =~ ${type}_X*"] {
+            regexp {X(\d+)Y(\d+)$} [get_property NAME $st] -> sx sy
+            if {$sx < $x0} { set x0 $sx }; if {$sx > $x1} { set x1 $sx }
+            if {$sy < $y0} { set y0 $sy }; if {$sy > $y1} { set y1 $sy }
+        }
+        if {$x1 >= 0} { resize_pblock [get_pblocks pb_avoid] -remove ${type}_X${x0}Y${y0}:${type}_X${x1}Y${y1} }
+    }
+}
+set_property CONTAIN_ROUTING true [get_pblocks pb_avoid]
+set_property IS_SOFT false [get_pblocks pb_avoid]
+# PS interface logic (AXI interconnects, DMA, reset) in fixed clock regions next to the PS, away from the rects
+if {[llength $psif]} {
+    foreach r $rects {
+        foreach cr [get_clock_regions -quiet -of_objects [get_sites -quiet -of_objects [rect_tiles $r]]] {
+            if {[lsearch -exact $psif [get_property NAME $cr]] >= 0} { error "-ps_if_regions: [get_property NAME $cr] contains part of $r" }
+        }
+    }
+    create_pblock pb_ps_if
+    add_cells_to_pblock [get_pblocks pb_ps_if] [get_cells -quiet {open_eye_bd_i/ps8_0_axi_periph open_eye_bd_i/axi_smc open_eye_bd_i/axi_dma_0 open_eye_bd_i/rst_ps8_0_100M}]
+    resize_pblock [get_pblocks pb_ps_if] -add [lmap cr $psif {string cat CLOCKREGION_$cr:CLOCKREGION_$cr}]
+    set_property PARENT pb_avoid [get_pblocks pb_ps_if]
+    set_property CONTAIN_ROUTING true [get_pblocks pb_ps_if]
+}}
+    close $f
+    add_files -fileset constrs_1 -norecurse $ctcl
+    set_property USED_IN_SYNTHESIS false [get_files $ctcl]
+}
+
 puts "INFO: project created: $proj_dir/$opt(name).xpr"
 
 # ---------------------------------------------------------------------------
@@ -451,9 +523,15 @@ if {$opt(build)} {
     set whs [get_property SLACK [get_timing_paths -hold]]
     puts "INFO: timing WNS $wns ns, WHS $whs ns"
     report_utilization -file $proj_dir/utilization.rpt
-    if {[llength $avoid]} {
-        set tiles [get_tiles -of_objects [get_clock_regions $avoid]]
-        set cells [get_cells -quiet -of_objects [get_sites -quiet -of_objects [get_clock_regions $avoid]]]
+    if {[llength $avoid] || [llength $rects]} {
+        if {[llength $avoid]} {
+            set tiles [get_tiles -of_objects [get_clock_regions $avoid]]
+        } else {
+            set tiles {}
+            foreach r $rects { lappend tiles {*}[rect_tiles $r] }
+            set avoid $rects
+        }
+        set cells [get_cells -quiet -of_objects [get_sites -quiet -of_objects $tiles]]
         foreach c [filter -quiet $cells {REF_NAME == BUFG_PS}] { puts "INFO:   PS clock buffer (fixed at the PS, not checked) $c [get_property LOC $c]" }
         set cells [filter -quiet $cells {REF_NAME != BUFG_PS}]
         # Only routing switches (PIPs) inside the regions use their configuration bits; nets that
