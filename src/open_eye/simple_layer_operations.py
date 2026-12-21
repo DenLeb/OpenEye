@@ -56,15 +56,32 @@ def flat(dram, layer, layer_number):
     dst[: flattened.size] = flattened.astype(dst.dtype)
 
 
-def _quantize_array(values, mult: int, shift_bits: int) -> np.ndarray:
-    """Apply fixed-point multiplier and floor bit-shift to an integer array, saturated to INT8."""
+def _quantize_array(values, mult: int, shift_bits: int, relu=False) -> np.ndarray:
+    """Apply fixed-point multiplier and floor bit-shift to an integer array, saturated to INT8 (relu: to 0..127)."""
     arr = np.asarray(values, dtype=np.int64)
     scaled = arr * int(mult)
     if shift_bits >= 0:
         scaled = scaled >> int(shift_bits)
     else:
         scaled = scaled << -int(shift_bits)
-    return np.clip(scaled, -128, 127)
+    return np.clip(scaled, 0 if relu else -128, 127)
+
+
+def residual_add(results, skip, layer_parameters):
+    """Residual add of two quantized feature maps [filter][x][y] as the hardware does it.
+
+    out = sat((results * residual_mult_a + skip * residual_mult_b) >> residual_shift), floor shift, INT8.
+    With residual_relu negative sums become 0 (ReLU behind the add).
+    Returns the type of results (dict of filters or array).
+    """
+    as_array = lambda v: np.asarray([v[f] for f in range(len(v))] if isinstance(v, dict) else v, dtype=np.int64)
+    a, b = as_array(results), as_array(skip)
+    b = b[: a.shape[0], : a.shape[1], : a.shape[2]]
+    if a.shape != b.shape:
+        raise ValueError(f"Residual add of layer '{layer_parameters.layer_name}': shapes {a.shape} and {b.shape} differ.")
+    total = a * int(layer_parameters.residual_mult_a) + b * int(layer_parameters.residual_mult_b)
+    out = np.clip(total >> int(layer_parameters.residual_shift), 0 if layer_parameters.residual_relu else -128, 127)
+    return {f: out[f].tolist() for f in range(len(out))} if isinstance(results, dict) else out
 
 
 def quantize_results(calculated_results, layer_parameters):
@@ -90,6 +107,7 @@ def quantize_dict(calculated_results, layer_parameters):
                 matrix,
                 int(layer_parameters.quantize[f % amount][0]),
                 int(layer_parameters.quantize[f % amount][1]),
+                layer_parameters.relu,
             ).tolist()
             for f, matrix in calculated_results.items()
         }
@@ -101,5 +119,6 @@ def quantize_dict(calculated_results, layer_parameters):
             arr[f],
             int(layer_parameters.quantize[f % amount][0]),
             int(layer_parameters.quantize[f % amount][1]),
+            layer_parameters.relu,
         )
     return out.tolist()

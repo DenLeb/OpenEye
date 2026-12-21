@@ -19,12 +19,14 @@ FEATURES_ON = {
     "BRANCHES": "2", "STRIDE_ENABLED": "1", "DEPTHWISE_ENABLED": "1", "MAX_POOLING": "1", "AVERAGE_POOLING": "0",
     "CLUSTER_ROWS": "2", "CLUSTER_COLUMNS": "2", "BUFFER_WIDTH_IACT": "17", "BUFFER_WIDTH_PSUM": "19",
     "BUFFER_WIDTH_WGHT": "19", "CHANNEL_CYCLE_WIDTH": "12", "LIMIT_SIZE_IACT": "18", "LIMIT_SIZE_PSUM": "16",
+    "RESIDUAL_ENABLED": "1", "RELU_ENABLED": "1",
 }
 FEATURES_OFF = FEATURES_ON | {
-    "BRANCHES": "1", "STRIDE_ENABLED": "0", "DEPTHWISE_ENABLED": "0", "MAX_POOLING": "0",
+    "BRANCHES": "1", "STRIDE_ENABLED": "0", "DEPTHWISE_ENABLED": "0", "MAX_POOLING": "0", "RESIDUAL_ENABLED": "0", "RELU_ENABLED": "0",
 }
 OPTIONAL = {"stride_x", "dw_mode", "max_pooling", "choose_iact_buffer_output",
-            "choose_iact_buffer_input", "concat_limit"}
+            "choose_iact_buffer_input", "concat_limit", "residual_add", "residual_buffer",
+            "residual_mult_a", "residual_mult_b", "residual_shift", "residual_relu", "relu"}
 
 
 def set_configuration(monkeypatch, config, dma_bitwidth):
@@ -129,6 +131,21 @@ def test_parameters_set_the_layout(tmp_path, monkeypatch, generated, simulated, 
         compile_args=["-g2012"],
         sim_build=str(tmp_path / "sim_build"),
     )
+
+
+def test_top_level_passes_all_parameters(tmp_path, monkeypatch):
+    """OpenEye_FPGA.v connects every parameter and port of dma_storage. A missing one only shows in the
+    Vivado IP, where dma_storage.v is generated for the defaults and not for the simulated configuration."""
+    import re
+    from open_eye import generator
+
+    set_configuration(monkeypatch, FEATURES_ON, 64)
+    text = (Path(__file__).resolve().parents[2] / "hdl" / "OpenEye_FPGA.v").read_text()
+    parameters, ports = re.search(r"dma_storage\s*#\((.*?)\n\s*\)\s*dma_storage\s*\((.*?)\);", text, re.S).groups()
+    connected = lambda block: set(re.findall(r"^\s*\.(\w+)", block, re.M))
+    assert set(generator.dma_storage_parameters(REGMAP_DIR)) - connected(parameters) == set()
+    registers = {reg["name"] for reg in generator.layout_registers(REGMAP_DIR)[0]}
+    assert registers - connected(ports) == set()
 
 
 def test_without_parameters_fails(tmp_path, monkeypatch):

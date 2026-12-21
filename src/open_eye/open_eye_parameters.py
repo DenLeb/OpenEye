@@ -218,6 +218,8 @@ class OpenEyeParameters(object):
         self.QUANTIZE_OUTPUT = int(os.getenv("QUANTIZE_OUTPUT") or 0)
         # Pooling hardware behind the quantizers: 1 builds it, 0 leaves it out
         self.MAX_POOLING = int(os.getenv("MAX_POOLING") or 1)
+        # ReLU in the quantizers: 1 sends the register relu, 0 leaves it out
+        self.RELU_ENABLED = int(os.getenv("RELU_ENABLED") or 1)
         self.AVERAGE_POOLING = int(os.getenv("AVERAGE_POOLING") or 0)
         if self.AVERAGE_POOLING:
             raise ValueError("AVERAGE_POOLING=1: average pooling is not implemented yet.")
@@ -305,6 +307,10 @@ class OpenEyeParameters(object):
         # that needs the feature then raises an error.
         self.QUANTIZED_OUTPUT_ENABLED = int(os.getenv("QUANTIZED_OUTPUT_ENABLED") or 1)  # INT8 results for the host
         self.TILING_ENABLED = int(os.getenv("TILING_ENABLED") or 1)  # Parts of a layer in one psum buffer
+        # Residual add (ResNet): the conv that ends the main path adds the skip activations while it writes its
+        # results back (residual_add_unit.v). 0: the host adds them.
+        self.RESIDUAL_ENABLED = int(os.getenv("RESIDUAL_ENABLED") or 0)
+        self.RESIDUAL_MULT_WIDTH = int(os.getenv("RESIDUAL_MULT_WIDTH") or 16)  # Signed factors of both operands
 
         # Cycles the psums are delayed between the PEs and the psum buffer, at least 1.
         self.PSUM_DELAY_STAGES = int(os.getenv("PSUM_DELAY_STAGES") or 22)

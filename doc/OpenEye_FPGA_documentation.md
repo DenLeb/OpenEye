@@ -37,6 +37,7 @@ Responsibilities:
 | Collect partial sums from `OpenEye_Parallel`, store them in PSUM SRAMs, apply quantization, and optionally route them back as iact for the next layer | PSUM FSM + `psum_buffer_SP` array |
 | Send final 20-bit PSUM words (or 8-bit quantized activations) back to the host | DMA output port (`data_dma_o` / `enable_dma_o` / `ready_dma_i`) |
 | Perform 2×2 max-pooling on-chip, directly after the quantization | `pooling_unit` between the activation packer and the iact buffer / DMA output |
+| Add the skip activations of a residual connection (ResNet) while the results are written back | `residual_add_unit` in `gen_residual`, between the packer and the iact buffer |
 
 ---
 
@@ -307,6 +308,9 @@ All other widths are localparams in `OpenEye_FPGA.v`, derived from these and fro
 | `TILING_ENABLED` | `1` | `0` drops the registers `psum_addr_start` and `psum_addr_skip`: a layer whose results stay on the chip cannot be split anymore |
 | `QUANTIZED_OUTPUT_ENABLED` | `1` | `0` drops the register `quantize_output`: results for the host are always 32-bit psums |
 | `PSUM_ROTATION` | `1` | RTL parameter: `0` leaves the psum rotation out of `psum_pipeline` and `router_configurator` and drops the register `psum_rotation` (see 10.5.1). With one cluster row it is always 0 |
+| `RELU_ENABLED` | `1` | `1` sends the layer register `relu` (ReLU in `quantization_unit`), `0` drops it |
+| `RESIDUAL_ENABLED` | `0` | `1` builds the residual add (`gen_residual`, `residual_add_unit`, see 5.14); only with `BRANCHES > 1`. `0` drops the registers `residual_*` |
+| `RESIDUAL_MULT_WIDTH` | `16` | Width of the signed factors `residual_mult_a/b`; `residual_shift` has `$clog2(RESIDUAL_MULT_WIDTH + 9)` bits |
 | `PSUM_DELAY_STAGES` | `22` | Stages of the psum delay line in `OpenEye_Cluster`, at least 1. One stage works for a single cluster (MNIST, conv layers); with two cluster columns some runs hang with 1 stage, there the smallest value is not known |
 
 The first two are environment variables only and work through the `enable` expressions in `regmap.yaml`; a layer that needs a missing register raises a `ValueError`. `yosys/gatemate.mk` shows a configuration with all optional features off (GateMate A1, see [deployment](source/fpga/deployment.md)).
@@ -549,7 +553,7 @@ The last group are products of per-layer values. The RTL does not multiply value
 ```
 quantized = (quant_mant[f] * (p + quant_offset[f])) >>> quant_exp[f]
 ```
-This implements per-channel fixed-point linear quantization.
+This implements per-channel fixed-point linear quantization. With the layer register `relu` negative results become 0 (activation function ReLU). `RELU_ENABLED=0` drops the register.
 
 ### 5.13 Max-Pooling (`pooling_unit.v`)
 
@@ -562,6 +566,33 @@ Max-pooling is not a layer of its own but an option of a convolution layer, like
 | 2 | Maximum of both rows; two results are joined to one 32-bit word |
 
 Build switch: `MAX_POOLING` (0 leaves the unit out). `AVERAGE_POOLING` and the register `pooling_mode` are reserved for average pooling, which is not implemented. Size before pooling: registers `psum_size_x` and `psum_size_y`.
+
+### 5.14 Residual add (`gen_residual`, `residual_add_unit.v`)
+
+A residual connection (Keras `Add` of two convolutions, ResNet) is not a layer of its own but an option of the later of the two convolutions ("main"). Its results are added to the results of the earlier one ("skip") while they are written back to the iact buffer:
+
+```
+out = sat((own * residual_mult_a + skip * residual_mult_b) >>> residual_shift)   // INT8, floor shift
+```
+
+With `residual_relu` negative sums become 0 (ReLU behind the add).
+
+The skip activations lie in part `residual_buffer` of the iact buffer (upper address bits), in the same layout as the results of main: filter pair, y, x, filter within the pair. Group g of RAM row r of the results is added to group g of RAM row r of the skip activations.
+
+| Part | Function |
+|---|---|
+| Read ahead | While `packing`, up to `ROWS_AHEAD` = 2 RAM rows of skip activations are read into `skip_row_0/1`; a read (`residual_read`) only takes place in a cycle without a write of the iact buffer. The data arrives `RAM_READ_LATENCY` = 2 cycles after the read. |
+| `residual_add_unit` | One lane per byte of a group: stage 1 the two products, stage 2 sum, arithmetic shift and saturation to INT8. Latency 2, `en_i` stalls it. |
+| Hand-over | `stored_valid` / `stored_data` replace `result_valid` / `result_data` in front of the packer; after the last group of a row, `skip_row_1` moves into `skip_row_0`. |
+| End | `residual_busy` holds `packer_flush` until the last sums have left the unit. |
+
+The rows are written in order and every row of skip activations is read before the same row of results is written, so main may overwrite the skip activations in place (both in the same part is still not allowed by the mapping, see below). Groups that arrive with `result_valid` after `psum_done` are no results and are not taken.
+
+Registers (only sent with `RESIDUAL_ENABLED=1` and `BRANCHES > 1`): `residual_add`, `residual_buffer`, `residual_mult_a`, `residual_mult_b`, `residual_shift`, `residual_relu`. With `quantize_output` the unit is bypassed; an add as the last layer is rejected by the mapping.
+
+Mapping (`execution_plan.py`): `_merge_add_layer` removes the add from the graph and notes `rel_layers["Residual"][main] = skip`; `_merge_relu_layer` does the same with a ReLU layer behind the add. The sum of a block may be the skip of the next one. Both results go to the host, which adds them and builds the next stream from the sum, if `RESIDUAL_ENABLED=0`, `BRANCHES=1`, one of the two layers sends its results to the host, main is split along the output rows or both use the same part of the iact buffer. Tiles along the filter sets stay on the chip; the add runs while the results of the last tile are written back.
+
+Not supported: an add of depthwise or dense layers or of the net input, pooling on main, inputs of different shapes (a stride needs a shortcut convolution).
 
 ---
 
@@ -694,6 +725,7 @@ Waits while `OpenEye_Parallel` computes. Tracks iterations via `current_cycle` a
 #### `RECEIVE_PSUMS_TO_IACT` (12)
 Used when `send_data_out == 0`: the computed psums are quantized and written back into the iact double-buffer to serve as activations for the next layer. The PSUM FSM sub-state `SEND_PSUM_TO_IACT` drives the quantization; this state assembles the resulting bytes into `buffer_SP_data_w_reg`.
 - With `max_pooling`, `pooling_unit` reduces the packed bytes before they are stored or sent
+- With `residual_add`, `gen_residual` adds the skip activations of part `residual_buffer` before the bytes are packed (see 5.14)
 - **Exit:** When `fsm_psum_current_state == PSUM_IDLE` and `pooling_unit` is empty → `GET_PARAMETERS`
 
 ---

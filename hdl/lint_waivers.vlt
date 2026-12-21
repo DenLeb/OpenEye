@@ -41,6 +41,8 @@ lint_off -rule UNUSEDPARAM -file "*RAM_DP_RW.v" -match "*'Implementation'*"
 // Systolic pass-through is only active for SYSTOLIC_GEMM_EN=1.
 lint_off -rule UNUSEDSIGNAL -file "*PE_cluster.v" -match "*'iact_pass_*"
 lint_off -rule UNUSEDSIGNAL -file "*PE.v" -match "*'iact_pass_*"
+// The registers of the residual add are only read with RESIDUAL_ENABLED=1 and BRANCHES > 1 (gen_residual).
+lint_off -rule UNUSEDSIGNAL -file "*OpenEye_FPGA.v" -match "*'residual_*"
 // dw_mode_w is only read by the dense state machine.
 lint_off -rule UNUSEDSIGNAL -file "*PE.v" -match "*'dw_mode_w'*"
 // Only the low bit of these psum ready vectors is read.

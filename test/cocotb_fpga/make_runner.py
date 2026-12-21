@@ -59,7 +59,7 @@ def run_make(tmp_path, target="run_isolated", **settings):
 
 
 def check_isolated(tmp_path, **settings):
-    """Run `make run_isolated`; every layer must pass, including the checks of all PEs."""
+    """Run `make run_isolated`; every layer must pass, including the checks of all PEs. Returns the log."""
     returncode, log = run_make(tmp_path, **settings)
     failed = "\n".join(line for line in log.splitlines() if line.startswith("[FAIL]"))
     assert returncode == 0, f"{failed}\nFiles: {tmp_path / 'workspace'}\n{log[-5000:]}"
@@ -67,3 +67,4 @@ def check_isolated(tmp_path, **settings):
     passed = [line for line in log.splitlines() if line.startswith("[PASS]")]
     assert passed and log.count("PE psum check: layer") >= len(passed)
     assert "is not covered, skipping" not in log and "no valid pass schedule" not in log
+    return log

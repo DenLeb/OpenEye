@@ -47,6 +47,7 @@ class LayerArtifact:
     streams: list[Any] = field(default_factory=list)
     preloaded_iact_words: dict[int, list[int]] | list[int] | None = None
     iact_input_branch: int = 0
+    residual_iact_words: dict[int, list[int]] | None = None  # skip activations of a residual add on the chip
 
 
 @dataclass
@@ -94,13 +95,22 @@ def envvars_to_vars():
     )
 
 
+def _is_relu_layer(layer):
+    """A ReLU as a layer of its own (not the activation argument of a layer)."""
+    return isinstance(layer, tf.keras.layers.ReLU) or (
+        isinstance(layer, tf.keras.layers.Activation) and getattr(layer.activation, "__name__", "") == "relu"
+    )
+
+
 def truncate_model(model):
     """Strip host-only reshape/recurrent wrapper layers not mapped to OpenEye hardware."""
     layers = model.layers if hasattr(model, "layers") else model
     return [
         layer
         for layer in layers
-        if not isinstance(layer, (tf.keras.layers.Bidirectional, tf.keras.layers.Flatten)) and "pooling" not in layer.name
+        if not isinstance(layer, (tf.keras.layers.Bidirectional, tf.keras.layers.Flatten, tf.keras.layers.Add))
+        and not _is_relu_layer(layer)
+        and "pooling" not in layer.name
     ]
 
 
@@ -145,11 +155,94 @@ def _merge_pooling_layer(layer, previous_layers, next_layers, pooling, concat_ax
     pooling.update(dict.fromkeys([prev, *sources], "max"))
 
 
+def _merge_add_layer(layer, previous_layers, next_layers, residual, pooling, position):
+    """Remove an add layer (residual connection) from the graph and let the later of its two conv inputs do it.
+
+    That conv ("main") adds the activations of the other input ("skip") to its results while it writes
+    them back (residual[main] = skip). Main reads the skip activations, so it is a successor of skip;
+    it is not one of its previous layers, because it does not compute with them.
+    """
+    name = layer.name
+    prevs = previous_layers[name]
+    if len(prevs) != 2:
+        raise ValueError(f"Add layer '{name}': exactly two inputs are supported, not {prevs}.")
+    for prev in prevs:
+        if "conv" not in prev or "depthwise" in prev:
+            raise ValueError(f"Add layer '{name}': both inputs must be Conv2D layers, not '{prev}'.")
+    main, skip = sorted(prevs, key=position.get, reverse=True)
+    if next_layers[main] != [name]:
+        raise ValueError(f"Add layer '{name}': '{main}' must not have other successors: {next_layers[main]}.")
+    if main in pooling:
+        raise ValueError(f"Add layer '{name}': '{main}' must not be followed by pooling.")
+    if main in residual:
+        raise ValueError(f"Add layer '{name}': '{main}' already adds the results of '{residual[main]}'.")
+    shapes = [tuple(tensor.shape)[1:] for tensor in layer.input]
+    if shapes[0] != shapes[1]:
+        raise ValueError(f"Add layer '{name}': the inputs have different shapes {shapes}.")
+    nexts = next_layers[name]
+    if not nexts:
+        raise ValueError(f"Add layer '{name}': a residual add as the last layer of the net is not supported.")
+    del previous_layers[name], next_layers[name]
+    next_layers[main] = nexts
+    for nxt in nexts:
+        previous_layers[nxt] = [main if q == name else q for q in previous_layers[nxt]]
+    next_layers[skip] = [main if q == name else q for q in next_layers[skip]]
+    residual[main] = skip
+
+
+def layer_relus(model):
+    """Names of the layers with a ReLU as activation argument; other functions are left to the host."""
+    relus = set()
+    for layer in model.layers:
+        if _is_relu_layer(layer) or not any(kind in layer.name for kind in ("conv", "dense")):
+            continue
+        function = getattr(getattr(layer, "activation", None), "__name__", "linear")
+        if function == "relu":
+            relus.add(layer.name)
+        elif function != "linear":
+            logger.warning("Activation '%s' of layer '%s' is not supported by the hardware and ignored.", function, layer.name)
+    return relus
+
+
+def _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu):
+    """Remove a ReLU layer from the graph; the layer before it does the ReLU with its results.
+
+    Behind an add it is done after the add (residual_relu), else by the quantizers (relu). Max pooling
+    in between does not matter, the order gives the same values.
+    """
+    name = layer.name
+    prevs, nexts = previous_layers[name], next_layers[name]
+    prev = prevs[0] if prevs else None
+    if prev not in residual and not any(kind in str(prev) for kind in ("conv", "dense")):
+        raise ValueError(
+            f"ReLU layer '{name}' follows {prev or 'the model input'}; it is only supported behind a conv or dense layer or an add."
+        )
+    if next_layers[prev] != [name]:
+        raise ValueError(f"ReLU layer '{name}': '{prev}' must not have other successors: {next_layers[prev]}.")
+    if prev in residual and not nexts:
+        raise ValueError(f"ReLU layer '{name}': a residual add as the last layer of the net is not supported.")
+    if any(getattr(layer, key, None) for key in ("max_value", "negative_slope", "threshold")):
+        raise ValueError(f"ReLU layer '{name}': max_value, negative_slope and threshold are not supported.")
+    del previous_layers[name], next_layers[name]
+    next_layers[prev] = nexts
+    for nxt in nexts:
+        previous_layers[nxt] = [prev if q == name else q for q in previous_layers[nxt]]
+    (residual_relu if prev in residual else relu).add(prev)
+
+
+def data_successors(rel_layers, name):
+    """Successors of a layer that compute with its results, i.e. without the layers that only add them."""
+    residual = rel_layers.get("Residual", {})
+    return [n for n in rel_layers["Next_Layer"].get(name, ()) if residual.get(n) != name]
+
+
 def build_layer_topology(model):
     """Build directed graph maps ('Previous_Layer', 'Next_Layer') across hardware-mapped layers.
 
     'Pooling' holds the layers whose results are pooled, with the kind of pooling. For a
-    concatenation it only means that its inputs are pooled.
+    concatenation it only means that its inputs are pooled. 'Residual' maps a conv layer that does
+    a residual add to the layer whose results it adds (see _merge_add_layer); 'Residual_Relu' holds
+    those with a ReLU behind the add, 'Relu' the layers with a ReLU of their own results.
     """
     previous_layers = {layer.name: [] for layer in model.layers}
     next_layers = {layer.name: [] for layer in model.layers}
@@ -175,13 +268,36 @@ def build_layer_topology(model):
         for nxt in nexts:
             previous_layers[nxt] = [q for q in previous_layers[nxt] if q != name] + prevs
 
+    # A ReLU directly behind a conv or dense layer first, so that a pooling layer behind it finds that layer.
+    residual, residual_relu, relu = {}, set(), layer_relus(model)
+    for layer in model.layers:
+        if _is_relu_layer(layer) and any(kind in "".join(previous_layers[layer.name]) for kind in ("conv", "dense")):
+            _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu)
+
     pooling = {}
     concat_axes = {layer.name: layer.axis for layer in model.layers if isinstance(layer, tf.keras.layers.Concatenate)}
     for layer in model.layers:
         if "pooling" in layer.name:
             _merge_pooling_layer(layer, previous_layers, next_layers, pooling, concat_axes)
 
-    return {"Previous_Layer": previous_layers, "Next_Layer": next_layers, "Pooling": pooling}
+    position = {layer.name: index for index, layer in enumerate(model.layers)}
+    for layer in model.layers:
+        if isinstance(layer, tf.keras.layers.Add):
+            _merge_add_layer(layer, previous_layers, next_layers, residual, pooling, position)
+        elif _is_relu_layer(layer) and layer.name in previous_layers:
+            _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu)
+
+    return {
+        "Previous_Layer": previous_layers, "Next_Layer": next_layers, "Pooling": pooling,
+        "Residual": residual, "Residual_Relu": residual_relu, "Relu": relu,
+    }
+
+
+def _log_relu(calculated_results, lpar):
+    """Log how many results the ReLU changes; 0 means that a test does not cover it."""
+    psums = calculated_results.values() if isinstance(calculated_results, dict) else calculated_results
+    values = np.concatenate([np.asarray(p).ravel() for p in psums])
+    logger.info("ReLU of %s: %d of %d results clipped.", lpar.layer_name, int((values < 0).sum()), values.size)
 
 
 def build_edge_to_slot_map(rel_layers):
@@ -212,15 +328,19 @@ def find_shared_iacts(order, rel_layers):
         return found
 
     # (first time, last time, writing layer, reading layers); layer n reads at 2n and writes at 2n + 1.
+    # A layer with a residual add reads the skip activations until it has written its results.
+    residual = rel_layers.get("Residual", {})
     step = {name: 2 * n for n, name in enumerate(order)}
     stored = []
     for name in order:
         targets = readers(name)
         if on_hardware(name) and name not in rel_layers["Host_Output"]:
             if targets:
-                stored.append((step[name] + 1, max(step[t] for t in targets), name, targets))
+                last = max(step[t] + int(residual.get(t) == name) for t in targets)
+                stored.append((step[name] + 1, last, name, targets))
         elif on_hardware(name) or "input" in name:
-            stored += [(step[t], step[t], None, [t]) for t in targets]
+            # Skip activations that the host adds never come back to the chip.
+            stored += [(step[t], step[t], None, [t]) for t in targets if residual.get(t) != name]
 
     shared_inputs, shared_outputs = set(), set()
     for i, (first, last, writer, targets) in enumerate(stored):
@@ -236,8 +356,18 @@ def build_layer_parameters(model, params, rel_layers):
     Normally a layer gets its activations from the previous one on the chip. If the results or
     the activations do not fit there, the previous layer sends its results to the host
     (rel_layers["Host_Output"]), which returns them with the stream of the next layer.
+
+    A residual add (rel_layers["Residual"]) runs on the chip if both its layers keep their results
+    there and the skip activations lie in another part of the iact buffer than the activations of
+    the adding layer. Otherwise both layers send their results to the host, which adds them.
     """
     host_output = rel_layers["Host_Output"] = set()
+    residual = rel_layers.get("Residual", {})
+    if residual and not (params.SERIAL and params.RESIDUAL_ENABLED and params.BRANCHES > 1):
+        for main, skip in residual.items():
+            logger.info("Residual add of '%s' and '%s' on the host (RESIDUAL_ENABLED=%d, BRANCHES=%d).",
+                        main, skip, params.RESIDUAL_ENABLED, params.BRANCHES)
+            host_output |= {main, skip}
     while True:
         rel_layers["Shared_Iacts"] = find_shared_iacts([layer.name for layer in model], rel_layers)
         if params.BRANCHES == 1 and rel_layers["Shared_Iacts"][1]:
@@ -251,20 +381,44 @@ def build_layer_parameters(model, params, rel_layers):
         for name, lpar in layer_parameters.items():
             if lpar.needs_host_input:
                 new.update(rel_layers["Previous_Layer"][name])
+        for main, skip in residual.items():
+            pair = {main, skip}
+            if pair <= host_output:
+                continue
+            if pair & (new | host_output):
+                logger.info("Residual add of '%s' and '%s' on the host: one of them sends its results there.", main, skip)
+                new |= pair
+            elif layer_parameters[skip].choose_iact_storage_output == layer_parameters[main].choose_iact_storage_input:
+                logger.info("Residual add of '%s' and '%s' on the host: both use part %d of the iact buffer.",
+                            main, skip, layer_parameters[main].choose_iact_storage_input)
+                new |= pair
+        new -= host_output
         if not new:
+            _set_residual_registers(layer_parameters, residual, host_output)
             return layer_parameters
         for name in sorted(new):
-            consumers = rel_layers["Next_Layer"][name]
-            if not any(kind in name for kind in ("conv", "dense")) or len(consumers) != 1 or (
+            consumers = data_successors(rel_layers, name)
+            residual_only = not consumers and name in residual.values()
+            if not residual_only and (not any(kind in name for kind in ("conv", "dense")) or len(consumers) != 1 or (
                 rel_layers["Previous_Layer"][consumers[0]] != [name]
                 or not any(kind in consumers[0] for kind in ("conv", "dense"))
-            ):
+            )):
                 raise ValueError(
                     f"The results of layer '{name}' do not fit into the on-chip buffers for {consumers}. Sending them "
                     "through the host is only supported for conv and dense layers with one conv or dense successor."
                 )
-            logger.info("Results of layer '%s' for '%s' go through the host.", name, consumers[0])
+            logger.info("Results of layer '%s' for '%s' go through the host.", name, consumers[0] if consumers else "the residual add")
         host_output |= new
+
+
+def _set_residual_registers(layer_parameters, residual, host_output):
+    """Registers of the layers that do a residual add on the chip, also in all their tiles."""
+    for main, skip in residual.items():
+        if main in host_output:
+            continue
+        for lpar in [layer_parameters[main], *layer_parameters[main].tiles]:
+            lpar.residual_add = 1
+            lpar.residual_buffer = int(layer_parameters[skip].choose_iact_storage_output)
 
 
 def load_benchmark_model(
@@ -506,6 +660,10 @@ def precompute_model_artifacts(
 
     # Map: target_layer_name -> {branch_idx: packed_ram_words}
     pending_iact_preload: dict[str, dict[int, list[int]]] = {}
+    # Residual add: adding layer -> {branch_idx: packed words} of the skip activations, and their values
+    pending_residual_preload: dict[str, dict[int, list[int]]] = {}
+    residual_skip_results: dict[str, Any] = {}
+    residual = rel_layers.get("Residual", {})
 
     # 3. Forward topological pass: compute golden references & DMA streams for ALL layers
     artifacts: list[LayerArtifact] = []
@@ -543,9 +701,18 @@ def precompute_model_artifacts(
         target_slots: list[tuple[str, int]] = []
         if lpar.quantize_output:
             quantized_results = slo.quantize_results(calculated_results, lpar)
+        if lpar.relu:
+            _log_relu(calculated_results, lpar)
+        forward_results = quantized_results  # activations of the next layers
         if ("input" not in layer_name) and not is_output_layer:
             if "add" not in layer_name and "concat" not in layer_name:
                 quantized_results = slo.quantize_results(calculated_results, lpar)
+                forward_results = quantized_results
+            if getattr(lpar, "residual_skip", None):
+                # The results plus the skip activations; on the chip already in the iact buffer.
+                forward_results = slo.residual_add(quantized_results, residual_skip_results[lpar.residual_skip], lpar)
+                if lpar.residual_add:
+                    quantized_results = forward_results
 
             if "concat" in layer_name:
                 # Concat does not run on hardware; forward each incoming branch's preloaded
@@ -566,17 +733,30 @@ def precompute_model_artifacts(
                             dest[b_idx] = words
             else:
                 packed_words = rtl_test_utils._to_ram_format(
-                    rtl_test_utils._iact_buffer_words(openeye_parameter, lpar, quantized_results),
+                    rtl_test_utils._iact_buffer_words(openeye_parameter, lpar, forward_results),
                     openeye_parameter,
                     lpar,
                 )
                 out_branch = int(getattr(lpar, "choose_iact_storage_output", 0))
 
                 for output_layer in next_layers:
+                    if residual.get(output_layer) == layer_name:
+                        # Skip activations of a residual add: not an input of output_layer.
+                        residual_skip_results[layer_name] = forward_results
+                        size_x, size_y = lpar.result_size()
+                        dram.fmap[f"residual:{layer_name}"] = [tum.fill_dram_with_ref(
+                            forward_results, np.zeros((int(lpar.filters), size_x, size_y), dtype=DRAM.DRAM_DTYPE),
+                            lpar, layer_parameters[output_layer],
+                        )]
+                        if not lpar.output_to_host:
+                            target_slots.append((output_layer, -1))
+                            if packed_words is not None:
+                                pending_residual_preload.setdefault(output_layer, {})[out_branch] = packed_words
+                        continue
                     target_slot = edge_to_slot[(layer_name, output_layer)]
                     target_slots.append((output_layer, target_slot))
                     dram.fmap[output_layer][target_slot] = tum.fill_dram_with_ref(
-                        quantized_results,
+                        forward_results,
                         dram.fmap[output_layer][target_slot],
                         lpar,
                         layer_parameters[output_layer],
@@ -599,6 +779,7 @@ def precompute_model_artifacts(
                 streams=streams,
                 preloaded_iact_words=preload_map,
                 iact_input_branch=preload_branch,
+                residual_iact_words=pending_residual_preload.get(layer_name) if lpar.residual_add else None,
             )
         )
 

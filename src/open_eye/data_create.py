@@ -172,8 +172,8 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
                 padding="same", strides=strides, name="path_A1_main_conv2d"
             )(shared_conv)
             path_a = tf.keras.layers.Conv2D(
-                filters, (kernelsize_x, kernelsize_y), 
-                padding="same", strides=strides, name="path_A2_main_conv2d"
+                filters, (kernelsize_x, kernelsize_y),
+                padding="same", strides=1, name="path_A2_main_conv2d"  # the stride is in A1 and in the shortcut
             )(path_a)
             
             # -- Pfad B (Skip-Connection / Shortcut) --
@@ -190,6 +190,8 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
                 
             # 4. Beide Pfade zusammen addieren
             added = tf.keras.layers.Add(name="add_paths")([path_a, path_b])
+            if int(os.getenv("RESIDUAL_RELU") or 0):
+                added = tf.keras.layers.ReLU(name="relu_paths")(added)
             
             # 5. Weitere Faltung nach der Addition
             final_conv = tf.keras.layers.Conv2D(
@@ -200,6 +202,38 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
             # Das Modell aus Input und letzter Schicht zusammensetzen
             model = tf.keras.Model(inputs=inputs, outputs=final_conv)
         
+        case "ReLU_Net":
+            # A ReLU behind conv, conv + pooling and dense layers, as activation argument and as a layer of its own.
+            kernel = (kernelsize_x, kernelsize_y)
+            model.add(tf.keras.layers.Conv2D(filters, kernel, padding="same", activation="relu", input_shape=(inputsize_x, inputsize_y, channels)))
+            model.add(tf.keras.layers.Conv2D(filters, kernel, padding="same"))
+            model.add(tf.keras.layers.ReLU())
+            model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
+            model.add(tf.keras.layers.Flatten())
+            model.add(tf.keras.layers.Dense(16, activation="relu"))
+            model.add(tf.keras.layers.Dense(outputsize, activation="relu"))
+        case "Residual_Stack":
+            # RESIDUAL_BLOCKS residual blocks in a row as in a ResNet: the sum of a block is the input and
+            # the skip of the next one. With STRIDE=2 the second block halves the size (shortcut conv).
+            # RESIDUAL_RELU=1: a ReLU behind every add and behind the first conv of the net and of every block.
+            inputs = tf.keras.Input(shape=(inputsize_x, inputsize_y, channels), name="input_layer")
+            relu = int(os.getenv("RESIDUAL_RELU") or 0)
+            conv = lambda name, size, stride=1, activation=None: tf.keras.layers.Conv2D(
+                filters, size, padding="same", strides=stride, name=name, activation=activation)
+            kernel = (kernelsize_x, kernelsize_y)
+            x = conv("initial_conv2d", kernel, activation="relu" if relu else None)(inputs)
+            for block in range(1, int(os.getenv("RESIDUAL_BLOCKS") or 2) + 1):
+                stride = strides if block == 2 else (1, 1)
+                path = conv(f"block{block}_a_conv2d", kernel, stride)(x)
+                if relu:
+                    path = tf.keras.layers.ReLU(name=f"block{block}_a_relu")(path)
+                path = conv(f"block{block}_b_conv2d", kernel)(path)
+                skip = x if stride == (1, 1) else conv(f"block{block}_shortcut_conv2d", (1, 1), stride)(x)
+                x = tf.keras.layers.Add(name=f"add_{block}")([path, skip])
+                if relu:
+                    x = tf.keras.layers.ReLU(name=f"relu_{block}")(x)
+            model = tf.keras.Model(inputs=inputs, outputs=conv("final_output_conv2d", kernel)(x))
+
         case "Conv_Pool_Conv_Pool_Conv":
             # As Conv_Pool_Conv with a second pool/conv pair: catches state that
             # the first pooling pass leaves behind for the second, as in MNIST.

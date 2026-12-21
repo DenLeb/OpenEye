@@ -4,7 +4,8 @@
 # For more details, see the LICENSE file in the root directory of this project.
 """Unit test of quantization_unit.v.
 
-Three pipeline stages: (mant * (psum + offset)) >>> shift, saturated to OUT_WIDTH bits.
+Three pipeline stages: (mant * (psum + offset)) >>> shift, saturated to OUT_WIDTH bits;
+relu_i = 1 turns negative results into 0.
 en_i = 0 holds all stages. BREAK_REF=1 makes the reference wrong on purpose; the test must
 fail then (checker sanity).
 """
@@ -30,15 +31,15 @@ def rand_signed(width):
     return random.randint(-(1 << (width - 1)), (1 << (width - 1)) - 1)
 
 
-def reference(c, mant, psum, offset, shift):
+def reference(c, mant, psum, offset, shift, relu=0):
     value = (mant * (psum + offset)) >> shift  # Python >> on ints is arithmetic
-    low, high = -(1 << (c["OUT"] - 1)), (1 << (c["OUT"] - 1)) - 1
+    low, high = 0 if relu else -(1 << (c["OUT"] - 1)), (1 << (c["OUT"] - 1)) - 1
     return min(max(value, low), high)
 
 
 async def start(dut):
     cocotb.start_soon(Clock(dut.clk_i, 10, unit="ns").start())
-    for name in ("rst_n", "en_i", "quant_mant", "psum_data", "quant_offset", "current_shift"):
+    for name in ("rst_n", "en_i", "quant_mant", "psum_data", "quant_offset", "current_shift", "relu_i"):
         getattr(dut, name).value = 0
     await FallingEdge(dut.clk_i)
     dut.rst_n.value = 1
@@ -63,6 +64,8 @@ async def random_values_with_stalls(dut):
     c = config()
     broken = os.environ.get("BREAK_REF") == "1"
     await start(dut)
+    relu = int(os.environ.get("RELU") or 0)  # constant during a layer
+    dut.relu_i.value = relu
     pending, results = [], []
     for _ in range(1500):
         enable = random.random() < 0.7
@@ -70,7 +73,7 @@ async def random_values_with_stalls(dut):
         apply(dut, *inputs)  # inputs while en_i is low are random and must be ignored
         dut.en_i.value = int(enable)
         if enable:
-            pending.append(reference(c, *inputs) + broken)
+            pending.append(reference(c, *inputs, relu) + broken)
         await FallingEdge(dut.clk_i)
         if enable:
             results.append(dut.quantized_value.value.to_signed())
@@ -93,6 +96,10 @@ async def saturation(dut):
         for _ in range(LATENCY):
             await FallingEdge(dut.clk_i)
         assert dut.quantized_value.value.to_signed() == expected, (mant, psum, offset, shift)
+        dut.relu_i.value = 1
+        await FallingEdge(dut.clk_i)
+        assert dut.quantized_value.value.to_signed() == max(expected, 0), ("relu", mant, psum, offset, shift)
+        dut.relu_i.value = 0
 
 
 @cocotb.test()
@@ -115,7 +122,7 @@ async def disabled_holds(dut):
     assert dut.quantized_value.value.to_signed() == 0, "reset"
 
 
-def run_quant(tmp_path, widths, broken=False, testcase=None):
+def run_quant(tmp_path, widths, broken=False, testcase=None, relu=0):
     from cocotb_test.simulator import run
 
     psum, mant, offset, shift, out = widths
@@ -126,7 +133,7 @@ def run_quant(tmp_path, widths, broken=False, testcase=None):
         python_search=[os.path.dirname(os.path.abspath(__file__))],
         parameters={"PSUM_WIDTH": psum, "MANT_WIDTH": mant, "OFFSET_WIDTH": offset, "SHIFT_WIDTH": shift, "OUT_WIDTH": out},
         extra_env={
-            **{name: str(value) for name, value in zip(NAMES, widths)}, "BREAK_REF": str(int(broken)),
+            **{name: str(value) for name, value in zip(NAMES, widths)}, "BREAK_REF": str(int(broken)), "RELU": str(relu),
             **({"COCOTB_TEST_FILTER": rf"(^|\.)({testcase})$"} if testcase else {}),
         },
         sim_build=str(tmp_path / "sim_build"),
@@ -135,8 +142,9 @@ def run_quant(tmp_path, widths, broken=False, testcase=None):
 
 # (PSUM, MANT, OFFSET, SHIFT, OUT); 32/25/16/6/8 is close to the system configuration.
 @pytest.mark.parametrize("widths", [(32, 8, 16, 5, 8), (32, 25, 16, 6, 8), (20, 8, 8, 5, 8), (16, 8, 20, 4, 4), (24, 12, 16, 5, 12)])
-def test_quantization_unit(tmp_path, widths):
-    run_quant(tmp_path, widths)
+@pytest.mark.parametrize("relu", [0, 1])
+def test_quantization_unit(tmp_path, widths, relu):
+    run_quant(tmp_path, widths, relu=relu)
 
 
 def test_quantization_unit_wrong_reference_fails(tmp_path):

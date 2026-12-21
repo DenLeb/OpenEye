@@ -77,3 +77,12 @@ registers:
   - {name: iact_cycle_mod_last, width: int(PE_POS_WIDTH)}
   - {name: iact_values_per_transmit, width: int(SIZE_X_WIDTH)}
   - {name: psum_rotation, width: 1, enable: int(PSUM_ROTATION) and int(CLUSTER_ROWS) > 1}
+  # Residual add while the results are written back (residual_add_unit.v), needs a second buffer part
+  - {name: residual_add, width: 1, enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
+  - {name: residual_buffer, width: ceil(log2(int(BRANCHES))), enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
+  - {name: residual_mult_a, width: int(RESIDUAL_MULT_WIDTH), enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
+  - {name: residual_mult_b, width: int(RESIDUAL_MULT_WIDTH), enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
+  - {name: residual_shift, width: ceil(log2(int(RESIDUAL_MULT_WIDTH) + 9)), enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
+  - {name: residual_relu, width: 1, enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
+  # ReLU of the quantized results of a layer (quantization_unit.v)
+  - {name: relu, width: 1, enable: int(RELU_ENABLED)}

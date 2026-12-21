@@ -80,6 +80,8 @@
 ///   IACT_ADDR_PER_PE      - Activation address words per PE
 ///   PSUM_PER_PE           - Partial-sum words per PE
 ///   PSUM_DELAY_STAGES     - Cycles the partial sums are delayed on their way to the psum buffer
+///   RESIDUAL_ENABLED      - 1: residual add (ResNet) while the results are written back to the iact buffer
+///   RESIDUAL_MULT_WIDTH   - Width of the signed factors of the residual add
 ///   WGHT_PER_PE           - Weight words per PE
 ///   IACT_MEM_ADDR_WORDS   - Number of activation memory words
 ///   PSUM_MEM_ADDR_WORDS  - Number of partial-sum memory words
@@ -138,6 +140,7 @@ module OpenEye_FPGA #(
       parameter PAGU_LEVELS_PSUM = 5,
       parameter DEPTHWISE_ENABLED = 0,
       parameter MAX_POOLING = 1,      // 1: build the 2x2 max pooling behind the quantizers
+      parameter RELU_ENABLED = 1,     // 1: send relu (regmap.yaml), the ReLU in the quantizers
       parameter AVERAGE_POOLING = 0,  // reserved, average pooling is not implemented yet
       parameter PSUM_ROTATION = 1,    // 1: build the psum rotation (only used with more than one cluster row)
       parameter TILING_ENABLED = 1,   // 1: send psum_addr_start/skip (regmap.yaml)
@@ -155,6 +158,8 @@ module OpenEye_FPGA #(
       parameter TRANS_WGHT_WIDTH = 24,
       parameter TRANS_PSUM_WIDTH = 24,
       parameter PSUM_DELAY_STAGES = 22,  // Delay of the psums between PEs and psum buffer, at least 1
+      parameter RESIDUAL_ENABLED = 0,     // 1: build the residual add behind the packer (residual_add_unit)
+      parameter RESIDUAL_MULT_WIDTH = 16, // Signed factors of the residual add
       parameter IACT_ADDR_PER_PE = 9,
       parameter PSUM_PER_PE = 32,
   `else
@@ -501,6 +506,7 @@ reg [1023:0] fst_path;
   wire [BRANCHES_CLOG == 0 ? 0 : BRANCHES_CLOG-1:0] choose_iact_buffer_output;                               // Value choose_iact_buffer should take when psums are being written back as activations (from dma_storage).
   wire fully_connected_layer;                                   // When 1: layer is a fully-connected (FC) layer; modifies iact packing and weight/psum addressing (from dma_storage).
   wire dw_mode;                                                 // When 1: layer is a depthwise convolution (DW) layer; modifies pe calculations.
+  wire relu;                                                // 1: ReLU of the quantized results (from dma_storage, 0 with RELU_ENABLED = 0).
   wire pooling;                                             // 1: 2x2 max pooling of the quantized results (from dma_storage).
   reg [         BUFFER_WIDTH_IACT-1:0] iact_buffer_addr_reg      [IACT_RAM_CELLS-1:0]; // Per-cell read/write address; advanced by the sliding-window logic in CONVERT_IACT.
 
@@ -568,6 +574,19 @@ reg [1023:0] fst_path;
   // router_configurator sets the psum router modes of it). Without PSUM_ROTATION or with one cluster row
   // the register is not sent (constant 0) and the modules leave the logic out.
   wire                    psum_rotation;     // Register of the layer (dma_storage)
+  // Residual add (gen_residual): while the results are written back, the skip activations of the same RAM
+  // row are read from part residual_buffer of the iact buffer and added by residual_add_unit. Without
+  // RESIDUAL_ENABLED (or with BRANCHES = 1) the registers are not sent (constant 0) and the logic is left out.
+  localparam integer RESIDUAL_SHIFT_WIDTH = $clog2(RESIDUAL_MULT_WIDTH + DATA_IACT_BITWIDTH + 1);  // as in regmap.yaml
+  wire                                               residual_add;       // Register of the layer (dma_storage)
+  wire [BRANCHES_CLOG == 0 ? 0 : BRANCHES_CLOG-1:0]  residual_buffer;    // Part of the iact buffer with the skip activations
+  wire [RESIDUAL_MULT_WIDTH-1:0]                     residual_mult_a;    // Factor of the results (signed)
+  wire [RESIDUAL_MULT_WIDTH-1:0]                     residual_mult_b;    // Factor of the skip activations (signed)
+  wire [RESIDUAL_SHIFT_WIDTH-1:0]                    residual_shift;
+  wire                                               residual_relu;      // 1: ReLU behind the add
+  wire                                               residual_read;      // The iact buffer reads a row of skip activations
+  wire [BUFFER_WIDTH_IACT-1:0]                       residual_read_row;  // Row of that read within the part
+  wire                                               residual_busy;      // Groups are in the residual add
   wire [TURN_WIDTH-1:0]   psum_turn;         // Row of every package that stores the current results
   wire [TURN_WIDTH-1:0]   iact_store_turn;   // Row that stores the activation in iact_input_window_q
   wire                    iact_enc_done;     // The iacts of a computation are sent
@@ -1144,6 +1163,9 @@ end
   // Groups of the packer that are stored or sent, see pooling_unit_inst
   wire                                                   result_valid;
   wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0]          result_data;
+  // The groups that are stored in the iact buffer: result_*, with the residual add behind it (gen_residual)
+  wire                                                   stored_valid;
+  wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0]          stored_data;
   wire                                                   packer_flush;
 
 
@@ -1853,8 +1875,8 @@ end
             fsm_cycle                  <= fsm_cycle + 1;
             iact_to_psum_trans_counter <= iact_to_psum_trans_counter + 1;
 
-            if (result_valid) begin
-              iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1)*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)] <= result_data;
+            if (stored_valid) begin
+              iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1)*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)] <= stored_data;
               for (b = 0; b < ((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1; b=b+1) begin
                 iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1-(b+1))*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)] <=
                 iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1-b)*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)];
@@ -2051,7 +2073,106 @@ end
   endgenerate
   assign result_valid = pool_layer ? pool_valid : packer_valid;
   assign result_data  = pool_layer ? pool_data : packer_data;
-  assign packer_flush = psum_done & !pool_busy;
+  assign packer_flush = psum_done & !pool_busy & !residual_busy;
+  // Residual add: the skip activations lie in part residual_buffer in the same layout as the results, so
+  // group g of RAM row r of the results is added to group g of row r there. Two rows are read ahead (rows
+  // are written in order, so a row is always read before the results overwrite it, also in place).
+  localparam integer ROW_GROUPS = (8/WRITEBACK_WORDS)*IACT_RAM_CELLS;            // Groups per RAM row
+  localparam integer GROUP_WIDTH = DATA_IACT_BITWIDTH*WRITEBACK_WORDS;
+  localparam integer ROW_WIDTH = IACT_RAM_CELLS*IACT_RAM_CELLS_WORD_BITWIDTH;
+  localparam integer ROWS_AHEAD = 2;                                             // Rows of skip activations held
+  localparam integer ROWS_AHEAD_WIDTH = $clog2(ROWS_AHEAD+1);
+  localparam integer RAM_READ_LATENCY = 2;                                       // BUFFER_A is Pipelined
+  generate
+    if (RESIDUAL_ENABLED == 1 && BRANCHES > 1) begin : gen_residual
+      wire residual_on = residual_add & !quantize_output;
+      wire active      = residual_on & packing;
+      reg  [ROW_WIDTH-1:0] skip_row_0;                   // Skip activations of the current row
+      reg  [ROW_WIDTH-1:0] skip_row_1;                   // and of the next one
+      reg  [ROWS_AHEAD_WIDTH-1:0] queued;                // Rows in skip_row_0/1
+      reg  [ROWS_AHEAD_WIDTH-1:0] in_flight;             // Reads whose data has not arrived yet
+      reg  [RAM_READ_LATENCY-1:0] read_q;                // Reads of the last cycles; the data arrives RAM_READ_LATENCY cycles later
+      reg  [BUFFER_WIDTH_IACT-1:0] next_row;             // Row of the next read
+      localparam integer GROUP_INDEX_WIDTH = $clog2(ROW_GROUPS+1);
+      reg  [GROUP_INDEX_WIDTH-1:0] group;                // Group of the current row that enters the add
+      reg  valid_s1, valid_s2;                           // Groups in the two stages of residual_add_unit
+      // Groups after psum_done are no results (the flush overwrites them), as for the pooling unit
+      wire take = active & result_valid & !psum_done & !quant_stall;
+      wire last_group = {{(EXT_WIDTH-GROUP_INDEX_WIDTH){1'b0}}, group} == ROW_GROUPS-1;
+      wire pop  = take & last_group;
+      wire push = read_q[RAM_READ_LATENCY-1];
+      wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0] sum;
+      wire [ROWS_AHEAD_WIDTH:0] rows_held = {1'b0, queued} + {1'b0, in_flight};
+      assign residual_read     = active & ({{(EXT_WIDTH-ROWS_AHEAD_WIDTH-1){1'b0}}, rows_held} < ROWS_AHEAD) & !iact_buffer_en_w[0];
+      assign residual_read_row = next_row;
+      assign residual_busy     = valid_s1 | valid_s2;
+      assign stored_valid      = residual_on ? valid_s2 : result_valid;
+      assign stored_data       = residual_on ? sum : result_data;
+
+      always @(posedge clk_i or negedge rst_n) begin
+        if (!rst_n) begin
+          skip_row_0 <= {ROW_WIDTH{1'b0}};
+          skip_row_1 <= {ROW_WIDTH{1'b0}};
+          queued     <= 0;
+          in_flight  <= 0;
+          read_q     <= 0;
+          next_row   <= 0;
+          group      <= 0;
+        end else if (!active) begin
+          queued     <= 0;
+          in_flight  <= 0;
+          read_q     <= 0;
+          next_row   <= 0;
+          group      <= 0;
+        end else begin
+          read_q    <= {read_q[RAM_READ_LATENCY-2:0], residual_read};
+          in_flight <= in_flight + {{(ROWS_AHEAD_WIDTH-1){1'b0}}, residual_read} - {{(ROWS_AHEAD_WIDTH-1){1'b0}}, push};
+          queued    <= queued + {{(ROWS_AHEAD_WIDTH-1){1'b0}}, push} - {{(ROWS_AHEAD_WIDTH-1){1'b0}}, pop};
+          if (residual_read) next_row <= next_row + 1'b1;
+          if (take) group <= last_group ? 0 : group + 1'b1;
+          if (pop) skip_row_0 <= skip_row_1;
+          if (push) begin
+            if (queued == {{(ROWS_AHEAD_WIDTH-1){1'b0}}, pop}) skip_row_0 <= iact_buffer_data_r;
+            else skip_row_1 <= iact_buffer_data_r;
+          end
+        end
+      end
+
+      always @(posedge clk_i or negedge rst_n) begin
+        if (!rst_n) begin
+          valid_s1 <= 0;
+          valid_s2 <= 0;
+        end else if (!quant_stall) begin
+          valid_s1 <= take;
+          valid_s2 <= valid_s1;
+        end
+      end
+
+      residual_add_unit #(
+          .LANES      (WRITEBACK_WORDS),
+          .DATA_WIDTH (DATA_IACT_BITWIDTH),
+          .MULT_WIDTH (RESIDUAL_MULT_WIDTH),
+          .SHIFT_WIDTH(RESIDUAL_SHIFT_WIDTH)
+      ) residual_add_unit_inst (
+          .clk_i (clk_i),
+          .rst_n (rst_n),
+          .en_i  (!quant_stall),
+          .a_i   (result_data),
+          .b_i   (skip_row_0[group*GROUP_WIDTH+:GROUP_WIDTH]),
+          .mult_a(residual_mult_a),
+          .mult_b(residual_mult_b),
+          .shift (residual_shift),
+          .relu  (residual_relu),
+          .sum_o (sum)
+      );
+    end else begin : gen_no_residual
+      assign residual_read     = 0;
+      assign residual_read_row = 0;
+      assign residual_busy     = 0;
+      assign stored_valid      = result_valid;
+      assign stored_data       = result_data;
+    end
+  endgenerate
   // The same groups for the quantized output (zeros while the packer is flushed)
   wire packed_valid = packing & (result_valid | packer_flush);
   wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0] packed_data = packer_flush ? 0 : result_data;
@@ -2113,6 +2234,7 @@ end
       .psum_rotation(psum_rotation),
       .send_data_out(send_data_out),
       .quantize_output(quantize_output),
+      .relu(relu),
       .quant_filter_cycles(quant_filter_cycles),
       .packed_valid_i(packed_valid),
       .packed_data_i(packed_data),
@@ -2158,7 +2280,9 @@ end
     if (BRANCHES != 1) begin : gen_branch_addr
       // The upper address bits select the part of a branch. They are ORed, not concatenated:
       // in part 0 the address may run on through the whole buffer if no other branch is stored.
-      assign iact_buffer_addr[k_gen] = {choose_iact_buffer, {BRANCHES_WIDTH{1'b0}}} | iact_buffer_addr_reg[k_gen];
+      // A read of the residual add (residual_read) takes the address of its row of skip activations.
+      assign iact_buffer_addr[k_gen] = residual_read ? {residual_buffer, {BRANCHES_WIDTH{1'b0}}} | residual_read_row
+                                                     : {choose_iact_buffer, {BRANCHES_WIDTH{1'b0}}} | iact_buffer_addr_reg[k_gen];
     end else begin : gen_single_addr
       assign iact_buffer_addr[k_gen] = iact_buffer_addr_reg[k_gen];
     end
@@ -2222,7 +2346,7 @@ end
             .Pipelined(1)
         ) iact_layer_buffer (
             .clk_i(clk_i),
-            .rd_en_i(iact_buffer_en_r[j_gen] & !iact_buffer_en_w[j_gen]),
+            .rd_en_i((iact_buffer_en_r[j_gen] & !iact_buffer_en_w[j_gen]) | residual_read),
             .wr_en_i(iact_buffer_en_w[j_gen]),
             .addr_i(iact_buffer_addr[j_gen]),
             .data_i(iact_buffer_data_w[j_gen*IACT_RAM_CELLS_WORD_BITWIDTH+:IACT_RAM_CELLS_WORD_BITWIDTH]),
@@ -2538,6 +2662,9 @@ end
         .PSUM_PER_PE             (PSUM_PER_PE),
         .PSUM_ROTATION           (PSUM_ROTATION),
         .QUANTIZED_OUTPUT_ENABLED(QUANTIZED_OUTPUT_ENABLED),
+        .RELU_ENABLED            (RELU_ENABLED),
+        .RESIDUAL_ENABLED        (RESIDUAL_ENABLED),
+        .RESIDUAL_MULT_WIDTH     (RESIDUAL_MULT_WIDTH),
         .SIZE_X_WIDTH            (SIZE_X_WIDTH),
         .SIZE_Y_WIDTH            (SIZE_Y_WIDTH),
         .STRIDE_ENABLED          (STRIDE_ENABLED),
@@ -2619,7 +2746,14 @@ end
         .psum_addr_start(psum_addr_start),
         .psum_addr_skip(psum_addr_skip),
         .quantize_output(quantize_output),
-        .quant_filter_cycles(quant_filter_cycles)
+        .quant_filter_cycles(quant_filter_cycles),
+        .residual_add(residual_add),
+        .residual_buffer(residual_buffer),
+        .residual_mult_a(residual_mult_a),
+        .residual_mult_b(residual_mult_b),
+        .residual_shift(residual_shift),
+        .residual_relu(residual_relu),
+        .relu(relu)
     );
 
 

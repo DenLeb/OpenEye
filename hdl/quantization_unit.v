@@ -9,7 +9,8 @@
 ///
 /// Requantizes a psum to OUT_WIDTH bits (used in psum_pipeline.v, TRANS_WORDS instances):
 ///   quantized_value = clamp((quant_mant * (psum_data + quant_offset)) >>> current_shift)
-/// in three register stages: 1. sum, 2. product, 3. arithmetic shift and saturation to the
+/// With relu_i = 1 negative results become 0 (activation function ReLU).
+/// It works in three register stages: 1. sum, 2. product, 3. arithmetic shift and saturation to the
 /// signed OUT_WIDTH range. A result appears three enabled cycles after its inputs; en_i = 0
 /// holds all stages. There is no valid output, the caller counts the cycles. The sum is one bit
 /// wider than its operands and the product MANT_WIDTH bits wider, so neither overflows.
@@ -29,6 +30,7 @@
 ///    psum_data       - Psum (signed)
 ///    quant_offset    - Offset of the filter, added before the multiplication (signed)
 ///    current_shift   - Arithmetic right shift after the multiplication
+///    relu_i          - 1: negative results become 0; constant during a layer, so it is not delayed
 ///    quantized_value - Saturated result, three enabled cycles after the inputs
 ///
 module quantization_unit #(
@@ -46,6 +48,7 @@ module quantization_unit #(
     input  wire signed [PSUM_WIDTH-1:0]   psum_data,       // raw accumulated PSUM word
     input  wire signed [OFFSET_WIDTH-1:0] quant_offset,    // quantization offset (per filter)
     input  wire        [SHIFT_WIDTH-1:0]  current_shift,   // arithmetic right-shift amount
+    input  wire                           relu_i,          // 1: ReLU, constant during a layer
 
     output reg  signed [OUT_WIDTH-1:0]    quantized_value // saturated result, three enabled cycles after the inputs
 );
@@ -95,7 +98,7 @@ module quantization_unit #(
     end
 
     // ---------------------------------------------------------------
-    // Stage 3: quantized_value = clamp(prod_s2 >>> shift_s2)
+    // Stage 3: quantized_value = clamp(prod_s2 >>> shift_s2), at least 0 with relu_i
     // ---------------------------------------------------------------
     wire signed [PROD_WIDTH-1:0] shifted = prod_s2 >>> shift_s2;
     // The value fits if all bits above the output sign bit equal the sign.
@@ -105,7 +108,8 @@ module quantization_unit #(
         if (!rst_n) begin
             quantized_value <= {OUT_WIDTH{1'b0}};
         end else if (en_i) begin
-            quantized_value <= fits ? shifted[OUT_WIDTH-1:0] : {shifted[PROD_WIDTH-1], {(OUT_WIDTH-1){!shifted[PROD_WIDTH-1]}}};
+            if (relu_i & shifted[PROD_WIDTH-1]) quantized_value <= {OUT_WIDTH{1'b0}};
+            else quantized_value <= fits ? shifted[OUT_WIDTH-1:0] : {shifted[PROD_WIDTH-1], {(OUT_WIDTH-1){!shifted[PROD_WIDTH-1]}}};
         end
     end
 

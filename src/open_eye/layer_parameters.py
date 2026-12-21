@@ -129,6 +129,18 @@ class LayerParameters:
         self.psum_add_up = 0
         self.complete_iacts_in_design = 0
         self.max_pooling = int(rel_layers.get("Pooling", {}).get(layer.name) == "max")  # 2x2, after quantization
+        # Activation function, done by the quantizers (before pooling and the residual add)
+        self.relu = int(layer.name in rel_layers.get("Relu", ()))
+        # Residual add (see execution_plan._merge_add_layer): out = sat((own * mult_a + skip * mult_b) >> shift)
+        # of the quantized results. residual_add = 1: the hardware adds the skip activations from part
+        # residual_buffer of the iact buffer while it writes the results back; 0: the host adds them.
+        self.residual_skip = rel_layers.get("Residual", {}).get(layer.name)
+        self.residual_relu = int(layer.name in rel_layers.get("Residual_Relu", ()))  # ReLU behind the add
+        self.residual_add = 0
+        self.residual_buffer = 0
+        self.residual_mult_a = int(os.getenv("OPENEYE_RES_MULT_A") or 181)
+        self.residual_mult_b = int(os.getenv("OPENEYE_RES_MULT_B") or 75)
+        self.residual_shift = int(os.getenv("OPENEYE_RES_SHIFT") or 8)
         self.output_cycles = 0
 
         # === Layer Shape Information ===
@@ -706,6 +718,15 @@ class LayerParameters:
         if not self.rel_layers["Next_Layer"][self.layer_name] and not params.QUANTIZE_OUTPUT and self.tile is None:
             logger.info("Layer '%s' ends with pooling, its output is quantized (8 bit).", self.layer_name)
 
+    def _check_relu(self, params):
+        """Raise an error if the hardware has no ReLU for this layer; psums for the host are sent without it."""
+        if not self.relu:
+            return
+        if not params.SERIAL or not params.RELU_ENABLED:
+            raise ValueError(f"Layer '{self.layer_name}' has a ReLU, but the hardware has none (RELU_ENABLED=0).")
+        if not self.rel_layers["Next_Layer"][self.layer_name] and not self._wants_quantized_output(params) and self.tile is None:
+            logger.info("Layer '%s' sends its psums (32 bit) without the ReLU, the host has to apply it.", self.layer_name)
+
     def choose_iact_location(self):
         """Configure activation storage and data flow flags based on layer position."""
         self.send_values_out = 1 if len(self.rel_layers["Next_Layer"][self.layer_name]) == 0 else 0
@@ -1037,6 +1058,7 @@ class LayerParameters:
         self.read_data_from_layer(layer)
         self.choose_iact_location()
         self._check_pooling(params)
+        self._check_relu(params)
         self.psum_buffer_rows = self.psum_size_y  # output rows in the psum buffer: all rows, also for a tile
         if self.tile is not None:
             self._set_tile_shape()
@@ -1211,6 +1233,19 @@ class LayerParameters:
         if "depthwise" in self.layer_name:
             return int(self.used_wght_per_PE)
         return math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
+
+    def residual_registers(self):
+        """Registers of the residual add; none if the hardware does not add (their registers may be left out)."""
+        if not self.residual_add:
+            return {}
+        return {
+            "residual_add": 1,
+            "residual_buffer": self.residual_buffer,
+            "residual_mult_a": self.residual_mult_a,
+            "residual_mult_b": self.residual_mult_b,
+            "residual_shift": self.residual_shift,
+            "residual_relu": self.residual_relu,
+        }
 
     def for_transmission(self, layer_repetition):
         """Parameters of one transmission: the tile if the layer is tiled, else the layer itself."""

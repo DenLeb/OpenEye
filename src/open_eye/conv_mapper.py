@@ -161,6 +161,7 @@ class ConvMapper(LayerMapper):
                 "y_lines_per_calc": layer_params.y_lines_per_calculation,
                 "store_in_psum": layer_params.store_in_psum,
                 "max_pooling": layer_params.max_pooling,
+                "relu": layer_params.relu,
                 "fully_connected_layer": layer_params.fully_connected,
                 "choose_iact_buffer_output": layer_params.choose_iact_storage_output,
                 "choose_iact_buffer_input": layer_params.choose_iact_storage_input,
@@ -187,6 +188,7 @@ class ConvMapper(LayerMapper):
                 "psum_addr_skip": layer_params.psum_addr_skip,
                 "quantize_output": layer_params.quantize_output,
                 "quant_filter_cycles": layer_params.quant_filter_cycles,
+                **layer_params.residual_registers(),
             }, params))
 
             # Slice PE bitmap directly into DMA-width words without binary string conversion

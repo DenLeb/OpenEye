@@ -71,6 +71,7 @@ module psum_pipeline #(
     input wire       psum_rotation,                               // 1: the rows of a package take turns in storing the results
     input wire       send_data_out,
     input wire       quantize_output,                             // 1: send the quantized results to the host
+    input wire       relu,                                        // 1: ReLU, negative quantized results become 0
     input wire [LOOP_LIMIT_SIZE-1:0] quant_filter_cycles,         // Read cycles per filter pair, 0: one factor for all
     input wire       packed_valid_i,                              // Quantized results from the activation packer
     input wire [DATA_IACT_BITWIDTH*((TRANS_WORDS < NUM_GLB_PSUM) ? TRANS_WORDS : NUM_GLB_PSUM)-1:0] packed_data_i,
@@ -846,6 +847,7 @@ generate
         .psum_data      (pre_quantized_value[gi]),
         .quant_offset   (quant_offset[quant_index]),
         .current_shift  (current_shift),
+        .relu_i         (relu),
         .quantized_value(quant_result[gi])
     );
   end

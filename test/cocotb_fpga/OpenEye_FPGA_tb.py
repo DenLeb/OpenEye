@@ -7,6 +7,7 @@ import logging
 import os
 
 import cocotb
+import numpy as np
 import tensorflow as tf
 from cocotb.clock import Clock
 from cocotb.triggers import SimTimeoutError, with_timeout
@@ -16,6 +17,7 @@ import open_eye.generic_test_utils as gtu
 import open_eye.host_output as host_output
 import open_eye.layer_execution_state as les
 import open_eye.rtl_test_utils as rtl_test_utils
+import open_eye.simple_layer_operations as slo
 import open_eye.stream_dicts as strdic
 import open_eye.test_utils_main as tum
 import open_eye.time_stamper as time_stamper
@@ -89,6 +91,9 @@ async def _execute_single_artifact(
                 openeye_parameter,
                 branch_idx=art.iact_input_branch,
             )
+        if art.residual_iact_words:
+            # Skip activations of the residual add, written by an earlier layer.
+            rtl_test_utils.preload_iact_storage(dut, art.residual_iact_words, openeye_parameter)
 
     streams = art.streams
     packets = []  # DMA words of every transmission if the results go to the host
@@ -103,6 +108,9 @@ async def _execute_single_artifact(
         )
         logger.info("Activations of %s taken from the received results of %s.", layer_name, previous[0])
 
+    if lpar.residual_add:
+        logger.info("Residual add of %s and %s on the chip (part %d, ReLU %d).",
+                    layer_name, lpar.residual_skip, lpar.residual_buffer, lpar.residual_relu)
     sent = {}  # last iact, wght and psum section sent for this layer
     finished_tiles = []  # PE references of the tiles whose results are already in the psum buffer
     for layer_repetition in range(lpar.needed_total_transmissions):
@@ -342,7 +350,12 @@ async def _execute_single_artifact(
                 )
 
     if lpar.output_to_host and host_results is not None:
-        host_results[layer_name] = (lpar, host_output.assemble_layer(packets, openeye_parameter, lpar))
+        results = host_output.assemble_layer(packets, openeye_parameter, lpar)
+        if lpar.residual_skip and not lpar.residual_add and lpar.residual_skip in host_results:
+            # The host adds the skip activations it received earlier.
+            results = np.asarray(slo.residual_add(results, host_results[lpar.residual_skip][1], lpar))
+            logger.info("Residual add of %s and %s on the host (ReLU %d).", layer_name, lpar.residual_skip, lpar.residual_relu)
+        host_results[layer_name] = (lpar, results)
 
 
 async def run_rtl_simulation(dut, plan: exec_plan.ModelExecutionPlan, layer_es, ptp):

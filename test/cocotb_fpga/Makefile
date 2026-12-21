@@ -85,6 +85,7 @@ VERILOG_SOURCES += $(HDL_PATH)/RAM_SP.v
 VERILOG_SOURCES += $(HDL_PATH)/RAM_DP_generic.v
 VERILOG_SOURCES += $(HDL_PATH)/RAM_DP_RW_generic.v
 VERILOG_SOURCES += $(HDL_PATH)/pooling_unit.v
+VERILOG_SOURCES += $(HDL_PATH)/residual_add_unit.v
 VERILOG_SOURCES += $(HDL_PATH)/RAM_SP_generic.v
 VERILOG_SOURCES += $(HDL_PATH)/iact_stream_constructor.v
 VERILOG_SOURCES += $(HDL_PATH)/router_configurator.v

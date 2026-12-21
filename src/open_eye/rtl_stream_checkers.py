@@ -32,6 +32,17 @@ from open_eye.rtl_stimulus import send_enable_conv, set_input
 logger = logging.getLogger("cocotb")
 
 
+
+def result_fmap_key(rel_layers, name):
+    """Key of dram.fmap that holds the results of a layer: its first successor that computes with them,
+    "residual:<name>" for skip activations that are only added by a residual add, or "Output"."""
+    residual = rel_layers.get("Residual", {})
+    next_layers = rel_layers["Next_Layer"][name]
+    successors = [n for n in next_layers if residual.get(n) != name]
+    if successors:
+        return successors[0]
+    return f"residual:{name}" if next_layers else "Output"
+
 def unrotated_psum_words(words, oep, layer_params, words_per_address):
     """The 32-bit results in the order without psum rotation.
 
@@ -96,8 +107,7 @@ async def _compare_stream_spatial(
     x = 0
     y = 0
     les.current_position = 0
-    next_layers = rel_layers["Next_Layer"][layer_parameters.layer_name]
-    dram_string = next_layers[0] if next_layers else "Output"
+    dram_string = result_fmap_key(rel_layers, layer_parameters.layer_name)
     target_fmap = dram.fmap[dram_string][0]
     if layer_parameters.output_filters:
         # A tile sends only its filters and rows.
@@ -475,8 +485,7 @@ async def compare_stream_Dense(
     beat = 0
     f = offset
     dut._log.info("Output Stream started")
-    next_layers = rel_layers["Next_Layer"][layer_parameters.layer_name]
-    dram_string = next_layers[0] if next_layers else "Output"
+    dram_string = result_fmap_key(rel_layers, layer_parameters.layer_name)
     target_vec = np.asarray(dram.fmap[dram_string][0]).reshape(-1)
     psum_bits = int(oep.DATA_PSUM_BITWIDTH)
     psum_mask = (1 << psum_bits) - 1
