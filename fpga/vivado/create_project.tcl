@@ -53,6 +53,14 @@
 #                    with -avoid_regions: slice rows (BRAM/DSP scaled) next to an avoided region
 #                    above or below that stay out of the pblocks too (default: 0). On the te0865,
 #                    10 rows made the nets at HPM0 unroutable, which enters the PL at the top of X1Y0.
+#   -impl_strategy <name>
+#                    strategy of the implementation run, e.g. Performance_Explore (default: Vivado's)
+#   -reset_bufg 0|1  put the reset net peripheral_aresetn of the PS reset block on a BUFG
+#                    (CLOCK_BUFFER_TYPE, inserted by opt_design), so it uses the clock network
+#                    instead of general routing (default: 0)
+#   -axis_slice 0|1  AXI4-Stream register slices between the DMA and OpenEye, in both directions
+#                    (default: 0). The handshake of these streams is the critical path if the
+#                    DMA is far away from OpenEye, e.g. with -ps_if_regions on the te0865.
 #   -build 0|1       run synthesis, implementation, bitstream and XSA (default: 0)
 #   -jobs <n>        parallel jobs for the runs (default: 16)
 #   -ip KEY=VALUE    set a parameter of the OpenEye IP; may be repeated
@@ -71,7 +79,7 @@ set script_dir [file dirname [file normalize [info script]]]
 # ---------------------------------------------------------------------------
 proc usage {msg} {
     puts "ERROR: $msg"
-    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-check_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
+    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-check_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-impl_strategy name\] \[-reset_bufg 0|1\] \[-axis_slice 0|1\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
     exit 1
 }
 
@@ -88,6 +96,9 @@ set opt(ps_if_regions) ""
 set opt(avoid_margin) 0
 set opt(avoid_rects) ""
 set opt(check_rects) ""
+set opt(impl_strategy) ""
+set opt(reset_bufg) 0
+set opt(axis_slice) 0
 set opt(build)   0
 set opt(jobs)    16
 set opt(force)   0
@@ -98,7 +109,7 @@ while {[llength $rest] > 0} {
     set key [lindex $rest 0]
     switch -- $key {
         -force { set opt(force) 1; set rest [lrange $rest 1 end]; continue }
-        -ip_repo - -dir - -name - -pl_mhz - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -check_rects - -avoid_margin - -build - -jobs {
+        -ip_repo - -dir - -name - -pl_mhz - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -check_rects - -avoid_margin - -impl_strategy - -reset_bufg - -axis_slice - -build - -jobs {
             if {[llength $rest] < 2} { usage "$key needs a value" }
             set opt([string range $key 1 end]) [lindex $rest 1]
         }
@@ -266,8 +277,21 @@ set oe [create_bd_cell -type ip -vlnv user.org:user:open_eye_mt open_eye_mt_0]
 set_property -dict [concat $ip_default $ip_params] $oe
 
 # Streams and memory-mapped ports
-connect_bd_intf_net [get_bd_intf_pins axi_dma_0/M_AXIS_MM2S] [get_bd_intf_pins open_eye_mt_0/dma_i]
-connect_bd_intf_net [get_bd_intf_pins open_eye_mt_0/dma_o] [get_bd_intf_pins axi_dma_0/S_AXIS_S2MM]
+if {$opt(axis_slice)} {
+    foreach {name from to} {
+        axis_slice_mm2s axi_dma_0/M_AXIS_MM2S open_eye_mt_0/dma_i
+        axis_slice_s2mm open_eye_mt_0/dma_o axi_dma_0/S_AXIS_S2MM
+    } {
+        # REG_CONFIG 1: valid, data and ready are registered
+        set slice [create_bd_cell -type ip -vlnv xilinx.com:ip:axis_register_slice $name]
+        set_property CONFIG.REG_CONFIG {1} $slice
+        connect_bd_intf_net [get_bd_intf_pins $from] [get_bd_intf_pins $name/S_AXIS]
+        connect_bd_intf_net [get_bd_intf_pins $name/M_AXIS] [get_bd_intf_pins $to]
+    }
+} else {
+    connect_bd_intf_net [get_bd_intf_pins axi_dma_0/M_AXIS_MM2S] [get_bd_intf_pins open_eye_mt_0/dma_i]
+    connect_bd_intf_net [get_bd_intf_pins open_eye_mt_0/dma_o] [get_bd_intf_pins axi_dma_0/S_AXIS_S2MM]
+}
 connect_bd_intf_net [get_bd_intf_pins axi_dma_0/M_AXI_MM2S] [get_bd_intf_pins axi_smc/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins axi_dma_0/M_AXI_S2MM] [get_bd_intf_pins axi_smc/S01_AXI]
 connect_bd_intf_net [get_bd_intf_pins axi_smc/M00_AXI] [get_bd_intf_pins zynq_ultra_ps_e_0/S_AXI_HP0_FPD]
@@ -306,6 +330,10 @@ set rst_pins {
     ps8_0_axi_periph/M00_ARESETN ps8_0_axi_periph/M01_ARESETN
 }
 if {$hpm1} { lappend clk_pins zynq_ultra_ps_e_0/maxihpm1_fpd_aclk }
+if {$opt(axis_slice)} {
+    lappend clk_pins axis_slice_mm2s/aclk axis_slice_s2mm/aclk
+    lappend rst_pins axis_slice_mm2s/aresetn axis_slice_s2mm/aresetn
+}
 if {$opt(firewall)} {
     lappend clk_pins axi_firewall_0/aclk axi_smc_fw_ctl/aclk
     lappend rst_pins axi_firewall_0/aresetn axi_smc_fw_ctl/aresetn
@@ -503,6 +531,19 @@ if {[llength $psif]} {
     close $f
     add_files -fileset constrs_1 -norecurse $ctcl
     set_property USED_IN_SYNTHESIS false [get_files $ctcl]
+}
+
+if {$opt(reset_bufg)} {
+    set ctcl [file join $proj_dir reset_bufg.tcl]
+    set f [open $ctcl w]
+    puts $f "# Reset of the PS reset block on a BUFG (create_project.tcl -reset_bufg)"
+    puts $f {set_property CLOCK_BUFFER_TYPE BUFG [get_nets -of_objects [get_pins open_eye_bd_i/rst_ps8_0_100M/peripheral_aresetn[0]]]}
+    close $f
+    add_files -fileset constrs_1 -norecurse $ctcl
+    set_property USED_IN_SYNTHESIS false [get_files $ctcl]
+}
+if {$opt(impl_strategy) ne ""} {
+    set_property strategy $opt(impl_strategy) [get_runs impl_1]
 }
 
 puts "INFO: project created: $proj_dir/$opt(name).xpr"

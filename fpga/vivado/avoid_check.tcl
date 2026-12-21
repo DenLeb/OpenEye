@@ -44,10 +44,22 @@ proc avoid_use {tiles label {kind avoid_regions} {prefix "INFO:  "}} {
     set tset [dict create]
     foreach t $tiles { dict set tset $t 1 }
     set touch [filter -quiet [get_nets -quiet -of_objects [get_nodes -quiet -of_objects $tiles]] {TYPE != POWER && TYPE != GROUND}]
-    set ps_nets [filter -quiet $touch {TYPE == GLOBAL_CLOCK || NAME =~ */pl_clk_unbuffered* || NAME =~ */pl_resetn0*}]
+    # Only the clock nets of the BUFG_PS are excluded; a net on a BUFG of the PL (e.g. -reset_bufg)
+    # is checked like any other net.
+    set ps_nets {}
+    set checked {}
+    foreach n $touch {
+        set ps [string match {*/pl_clk_unbuffered*} $n]
+        if {[string match {*/pl_resetn0*} $n]} { set ps 1 }
+        if {[get_property TYPE $n] eq "GLOBAL_CLOCK"} {
+            set drv [get_cells -quiet -of_objects [get_pins -quiet -leaf -of_objects $n -filter {DIRECTION == OUT}]]
+            if {[llength [filter -quiet $drv {REF_NAME == BUFG_PS}]]} { set ps 1 }
+        }
+        if {$ps} { lappend ps_nets $n } else { lappend checked $n }
+    }
     set nets {}
     set pips 0
-    foreach n [filter -quiet $touch {TYPE != GLOBAL_CLOCK && NAME !~ */pl_clk_unbuffered* && NAME !~ */pl_resetn0*}] {
+    foreach n $checked {
         # a PIP is named <tile>/<tile type>.<from>-><to>
         set used {}
         foreach p [get_pips -quiet -of_objects $n] {
