@@ -9,12 +9,13 @@ works, each weight SPad word holds one weight in lane 0. The channels are comput
 used_channels (an incomplete last group is padded with zero channels), one group per pass. Several
 clusters spread the output columns; clusters that are not needed stay unused (no kernel blocks).
 The tests check the operands and partial sums of all PEs and the result. Run them in parallel
-with `pytest -n 24`. Not supported yet: one single channel, PARALLEL_MACS > 2 (fails for convs, too).
+with `pytest -n 24`. test_depthwise_stack has the depthwise layers between other convs, so their results
+go to the next layer on the chip. Not supported yet: one single channel, PARALLEL_MACS > 2 (fails for convs, too).
 """
 
 import pytest
 
-from make_runner import check_isolated
+from make_runner import check_isolated, run_make
 
 # cluster rows, cluster columns, input x, input y, channels, PARALLEL_MACS, stride
 CASES = [
@@ -56,3 +57,33 @@ def test_depthwise(tmp_path, rows, columns, size_x, size_y, channels, macs, stri
         PARALLEL_MACS=macs,
         STRIDE=stride,
     )
+
+
+# conv, DEPTHWISE_BLOCKS * (depthwise, 1x1 conv); the quantization factors differ per filter
+STACK = dict(LAYER="Depthwise_Stack", DEPTHWISE_ENABLED=1, STRIDE_ENABLED=1, OPENEYE_VARY_QUANT=1, INPUT_CHANNELS=4)
+STACK_CASES = [
+    # cluster rows, cluster columns, input x, input y, filters, other settings
+    pytest.param(1, 1, 8, 8, 16, {}, id="1x1"),
+    pytest.param(1, 1, 8, 8, 16, dict(PARALLEL_MACS=2), id="1x1_two_macs"),
+    pytest.param(1, 1, 9, 9, 16, dict(STRIDE=2), id="1x1_stride2"),
+    pytest.param(1, 1, 6, 6, 16, dict(DEPTHWISE_BLOCKS=2, DEPTHWISE_RELU=1), id="1x1_partial_x_block_relu"),
+    pytest.param(1, 2, 8, 8, 16, {}, id="1x2"),
+    pytest.param(2, 1, 8, 8, 16, {}, id="2x1"),
+    pytest.param(2, 2, 4, 4, 16, {}, id="2x2_narrow"),
+    pytest.param(2, 2, 16, 8, 16, {}, id="2x2_wide"),
+    pytest.param(2, 2, 8, 8, 64, {}, id="2x2_64_channels"),
+    pytest.param(2, 2, 9, 9, 16, dict(STRIDE=2), id="2x2_stride2"),
+    pytest.param(2, 2, 8, 8, 16, dict(DEPTHWISE_BLOCKS=3, DEPTHWISE_RELU=1), id="2x2_three_blocks_relu"),
+]
+
+
+@pytest.mark.parametrize("chained", [False, True], ids=["isolated", "chained"])
+@pytest.mark.parametrize("rows,columns,size_x,size_y,filters,settings", STACK_CASES)
+def test_depthwise_stack(tmp_path, rows, columns, size_x, size_y, filters, settings, chained):
+    settings = STACK | settings | dict(
+        CLUSTER_ROWS=rows, CLUSTER_COLUMNS=columns, INPUT_SIZE_X=size_x, INPUT_SIZE_Y=size_y, NUM_FILTERS=filters)
+    if not chained:
+        check_isolated(tmp_path, **settings)
+        return
+    code, log = run_make(tmp_path, "run", ISOLATED_LAYER_TRIALS=0, **settings)
+    assert code == 0 and "FAIL=0" in log, f"Files: {tmp_path / 'workspace'}\n{log[-5000:]}"

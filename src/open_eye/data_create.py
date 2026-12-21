@@ -212,6 +212,15 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
             model.add(tf.keras.layers.Flatten())
             model.add(tf.keras.layers.Dense(16, activation="relu"))
             model.add(tf.keras.layers.Dense(outputsize, activation="relu"))
+        case "Depthwise_Stack":
+            # Conv, then DEPTHWISE_BLOCKS blocks of a depthwise and a 1x1 conv as in MobileNet. STRIDE is
+            # the stride of the first depthwise layer. DEPTHWISE_RELU=1: a ReLU behind every layer.
+            kernel = (kernelsize_x, kernelsize_y)
+            activation = "relu" if int(os.getenv("DEPTHWISE_RELU") or 0) else None
+            model.add(tf.keras.layers.Conv2D(filters, kernel, padding="same", activation=activation, input_shape=(inputsize_x, inputsize_y, channels)))
+            for block in range(int(os.getenv("DEPTHWISE_BLOCKS") or 1)):
+                model.add(tf.keras.layers.DepthwiseConv2D(kernel, padding="same", activation=activation, strides=strides if block == 0 else 1))
+                model.add(tf.keras.layers.Conv2D(filters, (1, 1), padding="same", activation=activation))
         case "Residual_Stack":
             # RESIDUAL_BLOCKS residual blocks in a row as in a ResNet: the sum of a block is the input and
             # the skip of the next one. With STRIDE=2 the second block halves the size (shortcut conv).

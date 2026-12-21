@@ -380,8 +380,7 @@ class LayerParameters:
             (self.output_cycles * self.filter_slots * params.Clusters * params.NUM_GLB_PSUM) / math.ceil(params.DMA_BITWIDTH / 32)
         )
         self.get_pagu_values(params)
-        if "depthwise" not in self.layer_name or self._wants_quantized_output(params):
-            self._set_quantized_readout(params)
+        self._set_quantized_readout(params)
 
     def psum_steps(self, rows):
         """Output steps (output row, x block) that one psum buffer holds for `rows` output rows."""
@@ -652,7 +651,7 @@ class LayerParameters:
         OPENEYE_VARY_QUANT gives every filter another factor (0.5 to 8) to test the assignment
         of the factors to the filters and the saturation.
         """
-        if not os.environ.get("OPENEYE_VARY_QUANT") or ("depthwise" in self.layer_name and self.rel_layers["Next_Layer"][self.layer_name]):
+        if not os.environ.get("OPENEYE_VARY_QUANT"):
             return [1, shift]
         factor = 0.5 + 7.5 * ((f * 5 + f // 256) % 16) / 15  # must not repeat after 256 filters
         return [int(factor * (1 << 16)) + f, shift + 16]
@@ -991,7 +990,7 @@ class LayerParameters:
 
     def _set_psum_pagu(self, params):
         """Read order of the psum buffer for conv layers (see _set_quantized_readout)."""
-        channel_group = 4 if "depthwise" in self.layer_name and not self._wants_quantized_output(params) else 2
+        channel_group = 2  # filter pair, as in the iact buffer
         max_channels = min(self.different_kernels_per_calculation, channel_group)
         kernels = self.different_kernels_per_calculation
         # Clusters that are read one after the other. With kernels that span several cluster rows only
@@ -1209,8 +1208,7 @@ class LayerParameters:
         if self.psum_rotation and sum(1 for limit in self.psum_pagu_limit if limit) > params.PAGU_LEVELS_PSUM:
             # The rows of a package need one more loop of the psum PAGU than there are levels.
             self._without_psum_rotation(params)
-        if not is_depthwise or self._wants_quantized_output(params):
-            self._set_quantized_readout(params)
+        self._set_quantized_readout(params)
         if self.tile is None:
             self._split_into_tiles(
                 params,

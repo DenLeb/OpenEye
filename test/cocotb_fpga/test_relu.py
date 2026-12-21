@@ -4,8 +4,8 @@
 # For more details, see the LICENSE file in the root directory of this project.
 """ReLU of the quantized results (register relu, RELU_ENABLED), as activation argument or as a layer.
 
-LAYER=ReLU_Net has it behind conv, conv + max pooling and dense layers. Depthwise layers are not covered:
-their results do not reach the next layer correctly, also without a ReLU (2026-12-21).
+LAYER=ReLU_Net has it behind conv, conv + max pooling and dense layers; test_depthwise.py has
+it behind depthwise layers.
 "clipped" in the log counts the results that the ReLU sets to 0, so a test cannot pass without them.
 "isolated" runs every layer on its own with all PE checks, "chained" the whole net. Run in parallel
 with `pytest -n 12`.
