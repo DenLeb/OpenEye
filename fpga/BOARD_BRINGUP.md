@@ -5,6 +5,8 @@ Fact sheet of the board bring-up of OpenEye on three Zynq UltraScale+ boards, wr
 on the development workstation and not part of the repository; everything under `fpga/`, `hdl/` and
 `test/` is in the repository.
 
+**Milestone 1 (set 2026-12-22): scalability on ZCU104 and KV260, see section 10.**
+
 ## 1. Summary
 
 | | ZCU104 | KV260 | TE0865 ("zu19") |
@@ -355,3 +357,77 @@ cd /home/lebold/work/vitis_openeye
 - `openeye_te0865` (with ILA) not tested on the board.
 - Energy per inference on the KV260 with MNIST (INA260) not measured yet.
 - `-pl_mhz` and `-avoid_rects` in `create_project.tcl` are not committed yet.
+
+## 10. Milestone 1: scalability on ZCU104 and KV260 (set 2026-12-22)
+
+Goal: show how OpenEye scales with the number of clusters, on the boards, dense and sparse, with
+inference time and energy consumption at 200 MHz.
+
+### Configurations
+
+Cluster sizes are columns x rows (`CLUSTER_COLUMNS` x `CLUSTER_ROWS`), as in CLAUDE.md.
+
+| Board | Cluster sizes | Modes |
+|---|---|---|
+| KV260 | 1x1, 1x2, 2x1, 2x2 (up to 4 clusters) | dense (`SPARSITY_EN=0`) and sparse (`SPARSITY_EN=1`) each |
+| ZCU104 | the KV260 sizes, plus the twice as large ones with 4 rows: 1x4 and 2x4 (up to 8 clusters) | dense and sparse each |
+
+That gives 4 x 2 = 8 bitstreams on the KV260 and 6 x 2 = 12 on the ZCU104. 4 columns are not
+implemented and not part of the milestone.
+
+### Network: VGG-16 in full size
+
+Measured net: VGG-16 (configuration D) with 224x224 input, all 64...512 filters, dense 4096/4096/1000.
+About 15.5 GMAC and 138 M weights per inference, so every inference streams about 140 MB of weights
+over the DMA. Pure Python mapping (`LAYER=VGG-16 VGG_INPUT_SIZE=224 VGG_ALPHA=1 SIZE_X_WIDTH=15`,
+buffers 17/19/19 bit, 2026-12-22) works:
+
+| Clusters | Splits | Through the host |
+|---|---|---|
+| 1x1 | dense 37 parts, dense_1 6, dense_2 2 | results of conv2d and conv2d_1 (224x224x64 do not fit the psum buffer) |
+| 2x2 | dense 9 parts, dense_1 2 | nothing |
+
+To do before the boards:
+
+- `SIZE_X_WIDTH=15`: the first dense layer has 25088 inputs.
+- Input channels (decided 2026-12-22): 4, the 4th channel is all zeros (RGB + 0; later room for e.g.
+  lidar data). No special case for 3 channels. Real ImageNet weights (`tf.keras.applications.VGG16`)
+  get zero weights for the 4th channel and need the quantization with the 25-bit factors and no zero
+  points.
+- Simulation (decided 2026-12-22): the full-size net is tested with Verilator, all layers in parallel
+  (isolated runs, `make run_isolated SIM=verilator`); the whole net in one Icarus run is not feasible. Small versions pass
+  (`pytest test/cocotb_fpga/test_vgg16.py`, input 32, alpha 0.0625/0.125, 1x1 and 2x2).
+- Board app: results that go through the host (1x1) need the ARM to build the next iact stream from
+  the received data; the bench app only replays fixed streams so far.
+- Sparse (decided 2026-12-22): weights with 70 % zeros (pruned), for the sparse and the dense build
+  alike, so both compute the same net. Dense ImageNet weights have hardly any zeros and the random test
+  weights none, so the zeros have to be made on purpose.
+- Expected time: 1x1 has 12 MACs, so at least about 6.5 s per inference at 200 MHz; 2x4 about
+  0.8 s. Energy per inference then comes directly from the power readings.
+
+### Results to deliver per board, cluster size and mode
+
+- Inference time at 200 MHz: min/avg/max per inference over the correctness runs and a long loop;
+  correctness against the reference (all runs correct).
+- Energy consumption, broken down:
+  - power idle (bitstream loaded, OpenEye idle) and busy (inference loop), per rail where the sensor
+    allows it (ZCU104 IRPS5401: per rail and page; KV260 INA260: SOM input only);
+  - dynamic power (busy - idle), energy per inference (total and dynamic);
+  - resources (LUT, FF, BRAM, URAM, DSP) and timing (WNS) of each build, so that energy and time can be
+    set against the hardware cost.
+- Collected with the DSE framework (`dse/`, campaign YAML -> SQLite/CSV), one campaign for this
+  milestone.
+
+### Open points and blockers
+
+| Point | State |
+|---|---|
+| 4 cluster rows | supported by RTL and mapping (tested in simulation, e.g. 11x11 and 5x5 kernels on 4 rows); 1x4 and 2x4 have not been built for a board yet. |
+| True 200 MHz on ZCU104/KV260 | the PS IOPLL (1500 MHz) only gives 187.5 MHz (section 5). Needs another clock source (other PS PLL, or an MMCM in the PL). |
+| Timing at 200 MHz | dense 1x1 meets it on ZCU104/KV260 (at 187.5 MHz with margin, section 5). Sparse 1x1 failed at 200 MHz on the zu19 (WNS -0.404 ns, path `wght_data_handler/overhead_reg` -> `overhead_new_calc_reg` in the PE, 93 % routing). Larger arrays have not been built at 200 MHz yet. |
+| Sparse on the boards | never run on a board. Sparse with random zero weights (pruned) **works in simulation since 2026-12-22**: two faults of the host weight stream were fixed in Python, no RTL change (streams of different length were cut to the first PE's length; zeros at region ends could make `data_pipeline_wght.v` store a word of 0 that the next word overwrites), see `doc/sparse_weight_encoding.md`. `pytest -n 16 test/cocotb_fpga/test_sparse_weights.py` (5-95 % zeros, zero channel, 2x2, 2x4, 64 filters) and the pruned VGG-16 cases of `test_vgg16.py` (70 % zeros, zero 4th channel, 1x1 and 2x2, sparse chained) pass. Still open: `PARALLEL_MACS=2` with random zeros, and channel counts that are no multiple of the channel group (e.g. 6). |
+| Fit | whether 2x2 fits the KV260 (K26) and 2x4 the ZCU104 (xczu7ev) is not known: the builds decide. |
+| Network | **VGG-16 in full size** (224x224, alpha 1, 13 convs, 3 dense, 1000 classes), see below. |
+| Power resolution | ZCU104: no visible load change of the rail sum with 1x1 (section 7); KV260: 3.57 W idle -> 3.66 W busy. Energy per inference comes from long loops and the idle/busy difference. Larger arrays should show more. |
+| IP | version 1.4 (GAP, ReLU6) is packaged; no board build with it yet. |
+

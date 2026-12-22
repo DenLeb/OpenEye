@@ -22,6 +22,8 @@ Memory Layout (all arrays use ``DRAM_DTYPE = np.int32``):
         * Conv2D / Depthwise / Dense / GEMM: ``(filters,)``
 """
 
+import os
+
 import numpy as np
 
 DRAM_DTYPE = np.int32
@@ -35,6 +37,28 @@ def _replace_zeros_with_unit_signs(arr: np.ndarray, rng: np.random.Generator) ->
     if num_zeros > 0:
         arr[zero_mask] = rng.choice(_NONZERO_CHOICES, size=num_zeros)
     return arr
+
+
+def _wght_zero_fraction() -> float:
+    """OPENEYE_WGHT_ZERO_FRACTION: share of random zero weights (e.g. 0.7 like pruned weights), 0 = none."""
+    fraction = float(os.environ.get("OPENEYE_WGHT_ZERO_FRACTION", 0) or 0)
+    if not 0 <= fraction < 1:
+        raise ValueError(f"OPENEYE_WGHT_ZERO_FRACTION={fraction} must be in [0, 1).")
+    return fraction
+
+
+def _zero_input_channels() -> int:
+    """OPENEYE_ZERO_INPUT_CHANNELS: the last n channels of the net input are 0 (e.g. RGB + one zero channel)."""
+    return int(os.environ.get("OPENEYE_ZERO_INPUT_CHANNELS", 0) or 0)
+
+
+def _zero_weights(quant_w: np.ndarray, rng: np.random.Generator, checkerboard, fraction: float) -> None:
+    """Make zero weights in place: a random share `fraction` if it is set, else the checkerboard mask."""
+    _replace_zeros_with_unit_signs(quant_w, rng)
+    if fraction:
+        quant_w[rng.random(size=quant_w.shape) < fraction] = 0
+    elif checkerboard is not None:
+        quant_w[checkerboard] = 0
 
 
 class DRAMContents:
@@ -154,6 +178,8 @@ class DRAMContents:
         """Populate DRAM with vectorized quantized weights, biases, and initial activations."""
         rng = np.random.default_rng(seed) if seed is not None else self._rng
         layers_seq = model.layers if hasattr(model, "layers") else model
+        zero_fraction = _wght_zero_fraction()
+        zero_channels = _zero_input_channels()
         prev_layers_map = rel_layers["Previous_Layer"]
 
         for name, layer_param in layer_parameters.items():
@@ -166,7 +192,8 @@ class DRAMContents:
                 # Keras shape: (kx, ky, channels, depth_multiplier) -> (channels, kx, ky)
                 raw_w = np.asarray(keras_weights[0], dtype=np.float64)[..., 0]
                 quant_w = np.floor(127.0 * np.transpose(raw_w, (2, 0, 1))).astype(DRAM_DTYPE)
-                self.weights[name] = _replace_zeros_with_unit_signs(quant_w, rng)
+                _zero_weights(quant_w, rng, None, zero_fraction)
+                self.weights[name] = quant_w
 
                 if len(keras_weights) > 1:
                     raw_b = np.asarray(keras_weights[1], dtype=np.float64).ravel()
@@ -182,17 +209,16 @@ class DRAMContents:
                 raw_w = np.asarray(keras_weights[0], dtype=np.float64)
                 quant_w = np.floor(127.0 * np.transpose(raw_w, (2, 3, 1, 0))).astype(DRAM_DTYPE)
 
+                sparse_mask = None
                 if sparse_wghts:
                     c_idx = np.arange(quant_w.shape[0])[:, None, None, None]
                     f_idx = np.arange(quant_w.shape[1])[None, :, None, None]
                     y_idx = np.arange(quant_w.shape[2])[None, None, :, None]
                     x_idx = np.arange(quant_w.shape[3])[None, None, None, :]
                     sparse_mask = ((c_idx + f_idx + x_idx + y_idx) & 1) == 0
-
-                    _replace_zeros_with_unit_signs(quant_w, rng)
-                    quant_w[sparse_mask] = 0
-                else:
-                    _replace_zeros_with_unit_signs(quant_w, rng)
+                _zero_weights(quant_w, rng, sparse_mask, zero_fraction)
+                if zero_channels and prev_layers_map[name] == ["input_layer"]:
+                    quant_w[-zero_channels:] = 0  # weights of the zero input channels, as in a real net
                 tap_mask = getattr(layers_seq[layer_idx], "tap_mask", None)
                 if tap_mask is not None:
                     # Taps of a widened kernel (model_rewrite.py) stay 0; mask is (kx, ky), quant_w (.., ky, kx)
@@ -206,15 +232,12 @@ class DRAMContents:
                 quant_w = rng.integers(
                     -128, 127, size=(layer_param.filters, layer_param.iact_size_x), dtype=DRAM_DTYPE
                 )
+                sparse_mask = None
                 if sparse_wghts:
                     f_idx = np.arange(quant_w.shape[0])[:, None]
                     c_idx = np.arange(quant_w.shape[1])[None, :]
                     sparse_mask = ((c_idx + f_idx) & 1) == 0
-
-                    _replace_zeros_with_unit_signs(quant_w, rng)
-                    quant_w[sparse_mask] = 0
-                else:
-                    _replace_zeros_with_unit_signs(quant_w, rng)
+                _zero_weights(quant_w, rng, sparse_mask, zero_fraction)
 
                 self.weights[name] = quant_w
                 self.bias[name] = np.arange(1, layer_param.filters + 1, dtype=DRAM_DTYPE)
@@ -236,6 +259,8 @@ class DRAMContents:
                     if True:
                         sparse_mask = rng.random(size=shape) < sparsity_prob
                         iacts[sparse_mask] = 0
+                    if zero_channels:
+                        iacts[-zero_channels:] = 0  # e.g. RGB + one zero channel
 
                     self.fmap[name][0] = iacts
 

@@ -397,7 +397,8 @@ class WghtStreamMapper(object):
 
         if params.SERIAL:
             # === SERIAL MODE: Time-multiplex across clusters ===
-            num_words = len(stream[0][0][0])
+            # Sparse streams drop zero words, so the PEs may have different lengths: take the longest one
+            num_words = max(len(pe_words) for stream_x in stream for stream_xy in stream_x for pe_words in stream_xy)
             num_glb_wght = params.NUM_GLB_WGHT
             flat_stream = []
             for word in range(num_words):
@@ -627,6 +628,19 @@ class ConvWghtStreamMapper(WghtStreamMapper):
         kernel_row = int((cl_y % layer_params.used_Y_cluster) * params.PEs_Y + (router % layer_params.kernel_size[0]))
         filters = start_current_repetition
         spad_position = 0
+        # Sparse format: a zero weight is skipped and counted in the overhead of the next entry, also across
+        # the end of a region (one iact, all its filters). data_pipeline_wght.v finds the regions from the sum
+        # of these positions, steps over at most one region end per entry and stores the overhead relative to
+        # the region start; a stored word of 0 is overwritten by the next one, and an incoming word of 0 is
+        # dropped. So a zero is sent as an explicit zero weight (overhead >= 1, never 0 when stored) if the
+        # overhead field (max_overhead) is full or if it is the last weight of a region: only a single zero
+        # (after a nonzero last but one weight) is carried into the next region.
+        max_overhead = 2 ** (int(params.WGHT_WOH_Bitwidth) - int(params.WGHT_Bitwidth)) - 1
+
+        def skip(val):
+            last_of_region = filters + diff_kernels == end_filter
+            return (val == 0 and params.SPARSITY_EN and overhead_counter < max_overhead
+                    and not (last_of_region and overhead_counter > 0))
 
         if isinstance(dram, np.ndarray) and dram.ndim == 4:
             d0, d1, d2, d3 = dram.shape
@@ -641,7 +655,7 @@ class ConvWghtStreamMapper(WghtStreamMapper):
                         if valid_kr and (0 <= channel < d0) and (0 <= filters < d1) and (0 <= kernel_x < d2):
                             val = int(dram_kr[channel, filters, kernel_x])
                             spad_storage[w_idx][m_idx][0] = val
-                            if val == 0 and params.SPARSITY_EN:
+                            if skip(val):
                                 overhead_counter += 1
                             else:
                                 spad_storage[w_idx][m_idx][1] = overhead_counter
@@ -671,7 +685,7 @@ class ConvWghtStreamMapper(WghtStreamMapper):
                     try:
                         val = int(dram[channel][filters][kernel_x][kernel_row])
                         spad_storage[w_idx][m_idx][0] = val
-                        if val == 0 and params.SPARSITY_EN:
+                        if skip(val):
                             overhead_counter += 1
                         else:
                             spad_storage[w_idx][m_idx][1] = overhead_counter
@@ -763,7 +777,8 @@ class DenseWghtStreamMapper(WghtStreamMapper):
 
         if params.SERIAL:
             # === SERIAL MODE: Time-multiplex across clusters ===
-            num_words = len(wght_stream[0][0][0])
+            # Sparse streams drop zero words, so the PEs may have different lengths: take the longest one
+            num_words = max(len(pe_words) for stream_x in wght_stream for stream_xy in stream_x for pe_words in stream_xy)
             num_glb_wght = params.NUM_GLB_WGHT
             shift = int(params.WGHT_Trans_Bitwidth)
             flat_stream = []

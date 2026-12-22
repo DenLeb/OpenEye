@@ -428,36 +428,12 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
             channels = 4
             outputsize = 1000
             # Block 1
-            model.add(tf.keras.layers.Conv2D(int(64 * alpha), (3, 3), activation='relu', padding='same', input_shape=(inputsize_x, inputsize_y, channels)))
-            #model.add(tf.keras.layers.Conv2D(int(64 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
-
-            # Block 2
-            model.add(tf.keras.layers.Conv2D(int(128 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(128 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(128 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
-            # Block 3
-            model.add(tf.keras.layers.Conv2D(int(256 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(256 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(256 * alpha), (3, 3), activation='relu', padding='same'))
-            #model.add(tf.keras.layers.Conv2D(int(256 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
-
-            # Block 4
-            model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            #model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
-
-            # Block 5
-            model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            #model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            model.add(tf.keras.layers.Conv2D(int(512 * alpha), (3, 3), activation='relu', padding='same'))
-            
-            model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
+            # VGG-16 (configuration D): 2, 2, 3, 3, 3 convs per block, each block ends with 2x2 max pooling
+            model.add(tf.keras.Input(shape=(inputsize_x, inputsize_y, channels)))
+            for filters, convs in [(64, 2), (128, 2), (256, 3), (512, 3), (512, 3)]:
+                for _ in range(convs):
+                    model.add(tf.keras.layers.Conv2D(int(filters * alpha), (3, 3), activation='relu', padding='same'))
+                model.add(tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2)))
 
             # Classification Block
             model.add(tf.keras.layers.Flatten())

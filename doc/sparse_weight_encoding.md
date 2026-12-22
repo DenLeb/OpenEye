@@ -51,6 +51,31 @@ Padding occupies sub-word slots. Decoding the stream as one flat sequence
 therefore mistakes a pad for a weight and shifts every later filter - which is
 why row segmentation is not optional.
 
+## Rules of the host encoder (conv layers, 2026-12-22)
+
+`ConvWghtStreamMapper.write_wght_data_storage` (`src/open_eye/wght_stream_mapper.py`) counts the zeros
+before an entry also across the end of a row: `data_pipeline_wght.v` keeps the position sum in
+`overhead_reg`, steps to the next row when the sum reaches the row length (`first_spad_max_i`, the filters
+of the row) and stores the overhead relative to the start of the new row. This only works within three
+limits of the hardware, which random zero patterns (pruned weights) reach and the checkerboard test
+pattern never did:
+
+- An entry may step over **one** row end only: a row without any nonzero weight needs an entry.
+- The overhead field has 4 bits: at most 15 zeros before an entry.
+- An incoming word of 0 is dropped, and a **stored** word of 0 does not advance the second SPAD address,
+  so the next word overwrites it. A zero weight whose stored overhead is 0 is lost.
+
+So a zero is sent as an explicit zero weight (payload 0, overhead >= 1) if the overhead is full, or if it
+is the last weight of a row and zeros were skipped before it. Then at most one zero (after a nonzero last
+but one weight) is carried into the next row, and an explicit zero never lands on position 0 of a row,
+where its stored overhead would be 0. The PE multiplies it with 0.
+
+The PEs of a cluster get streams of different length (fewer words where more zeros were dropped).
+`create_complete_wght_stream` interleaves them up to the longest one; it used to cut all of them to the
+length of the first PE.
+
+Open: `PARALLEL_MACS = 2` with random zero weights still fails (rows may end in the middle of a word).
+
 ## The two scratchpads
 
 **Second SPAD (data).** The weights with their corrected tags. Word layout:
@@ -105,3 +130,9 @@ All of these pass, including the pattern that fails at PE_cluster level
 (`WGHT_ZERO_POS="||13,16"`). **The weight pipeline itself is therefore not the
 source of the remaining sparse mismatches** - it emits a correct SPAD image, and
 the defect lies in how PE.v's compute engine consumes it.
+
+System level (2026-12-22): `pytest -n 16 test/cocotb_fpga/test_sparse_weights.py` runs convolutions
+with 5 to 95 % random zero weights (fixed seeds), a zero input channel (rows without nonzero weights),
+32 and 64 filters, 2x2 and 2x4 clusters. The remaining mismatches seen before were the two stream faults
+above (stream length, explicit zeros), not the PE. `test/cocotb_PE` replays given weights with
+`PE_TB_ARRAYS` (`.npz` with `wghts`, optionally `iacts`).

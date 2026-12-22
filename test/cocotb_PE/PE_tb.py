@@ -861,4 +861,11 @@ def create_iact_wght_psum_arrays(dut):
     # Generate partial sums/bias: sequential values from 1 to (number of filters)
     psums = np.arange(1, M0 + 1, 1)
 
+    # PE_TB_ARRAYS: .npz with "wghts" (C0*S, M0) and optionally "iacts" (S, C0) to replay given data
+    if os.environ.get("PE_TB_ARRAYS"):
+        given = np.load(os.environ["PE_TB_ARRAYS"])
+        wghts = given["wghts"].astype(int)
+        if "iacts" in given:
+            iacts = given["iacts"].astype(int)
+
     return iacts, wghts, psums

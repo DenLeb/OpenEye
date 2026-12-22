@@ -213,12 +213,17 @@ async def send_stream(ptp, dut, stream, oep, lp, layer_repetition):
         cocotb.start_soon(set_input(ptp, dut.ready_dma_i, 1))
 
 
+def _longest(stream):
+    """Words of the longest lane: sparse streams drop zero words, so the lanes may differ in length."""
+    return max(len(words) for stream_x in stream for stream_xy in stream_x for words in stream_xy)
+
+
 async def write_iact(ptp, dut, stream, oep, lp):
     """Write input activations over the parallel interface."""
     if lp.skipIact != 1:
         while dut.iact_ready_o.value == 0:
             await Timer(ptp.clk_cycle, unit=ptp.clk_cycle_unit)
-        for position in range(len(stream[0][0][0])):
+        for position in range(_longest(stream)):
             iact_enable_signal = 0
             iact_transmission = 0
             for x_cluster in range(oep.Clusters_X):
@@ -247,7 +252,7 @@ async def write_wght(ptp, dut, stream, oep, lp):
             await Timer(ptp.clk_cycle, unit=ptp.clk_cycle_unit)
 
         cocotb.start_soon(set_input(ptp, dut.wght_enable_i, all_ready))
-        for position in range(len(stream[0][0][0])):
+        for position in range(_longest(stream)):
             wght_enable_signal = 0
             wght_transmission = 0
             for x_cluster in range(oep.Clusters_X):
@@ -273,13 +278,14 @@ async def write_bias(ptp, dut, stream, oep, lp):
     cocotb.start_soon(
         set_input(ptp, dut.psum_enable_i, (1 << (oep.Clusters_X * oep.Clusters_Y * oep.NUM_GLB_PSUM)) - 1)
     )
-    for position in range(len(stream[0][0][0])):
+    for position in range(_longest(stream)):
         psum_transmission = 0
         for x_cluster in range(oep.Clusters_X):
             for y_cluster in range(oep.Clusters_Y):
                 for router in range(oep.NUM_GLB_PSUM):
                     lane = router + y_cluster * oep.NUM_GLB_PSUM + x_cluster * oep.NUM_GLB_PSUM * oep.Clusters_Y
-                    psum_transmission += int(stream[x_cluster][y_cluster][router][position]) << (
+                    words = stream[x_cluster][y_cluster][router]
+                    psum_transmission += int(words[position] if position < len(words) else 0) << (
                         lane * oep.PSUM_Trans_Bitwidth
                     )
         cocotb.start_soon(set_input(ptp, dut.psum_data_i, psum_transmission))
