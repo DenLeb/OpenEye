@@ -429,7 +429,7 @@ async def model_test(dut):
     ptp = helpers.create_port_timing_params()
 
     tf_model_path = os.environ["MODEL_PATH"]
-    model = tf.keras.models.load_model(tf_model_path)
+    model = exec_plan.model_rewrite.rewrite_model(tf.keras.models.load_model(tf_model_path))
     rel_layers = exec_plan.build_layer_topology(model)
     trunc_model = exec_plan.truncate_model(model)
 

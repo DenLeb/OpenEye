@@ -56,15 +56,30 @@ def flat(dram, layer, layer_number):
     dst[: flattened.size] = flattened.astype(dst.dtype)
 
 
-def _quantize_array(values, mult: int, shift_bits: int, relu=False) -> np.ndarray:
-    """Apply fixed-point multiplier and floor bit-shift to an integer array, saturated to INT8 (relu: to 0..127)."""
+def _quantize_array(values, mult: int, shift_bits: int, relu=False, relu_max=127) -> np.ndarray:
+    """Apply fixed-point multiplier and floor bit-shift to an integer array, saturated to INT8 (relu: to 0..relu_max)."""
     arr = np.asarray(values, dtype=np.int64)
     scaled = arr * int(mult)
     if shift_bits >= 0:
         scaled = scaled >> int(shift_bits)
     else:
         scaled = scaled << -int(shift_bits)
-    return np.clip(scaled, 0 if relu else -128, 127)
+    return np.clip(scaled, 0 if relu else -128, int(relu_max) if relu else 127)
+
+
+def global_average_pool(results, layer_parameters):
+    """Global average pooling of quantized results [filter][x][y] as the hardware does it (global_pooling_unit).
+
+    out = sat((sum * gap_mult + 2^(gap_shift - 1)) >> gap_shift), floor shift, INT8, shape [filter][1][1].
+    Returns results unchanged if the layer has no global pooling.
+    """
+    if not getattr(layer_parameters, "global_pooling", 0):
+        return results
+    values = np.asarray([results[f] for f in range(len(results))] if isinstance(results, dict) else results, dtype=np.int64)
+    sums = values.reshape(len(values), -1).sum(axis=1)
+    shift = int(layer_parameters.gap_shift)
+    out = np.clip((sums * int(layer_parameters.gap_mult) + ((1 << shift) >> 1)) >> shift, -128, 127).reshape(-1, 1, 1)
+    return {f: out[f].tolist() for f in range(len(out))} if isinstance(results, dict) else out.tolist()
 
 
 def residual_add(results, skip, layer_parameters):
@@ -108,6 +123,7 @@ def quantize_dict(calculated_results, layer_parameters):
                 int(layer_parameters.quantize[f % amount][0]),
                 int(layer_parameters.quantize[f % amount][1]),
                 layer_parameters.relu,
+                getattr(layer_parameters, "relu_max", 127),
             ).tolist()
             for f, matrix in calculated_results.items()
         }
@@ -120,5 +136,6 @@ def quantize_dict(calculated_results, layer_parameters):
             int(layer_parameters.quantize[f % amount][0]),
             int(layer_parameters.quantize[f % amount][1]),
             layer_parameters.relu,
+            getattr(layer_parameters, "relu_max", 127),
         )
     return out.tolist()

@@ -82,6 +82,8 @@
 ///   PSUM_DELAY_STAGES     - Cycles the partial sums are delayed on their way to the psum buffer
 ///   RESIDUAL_ENABLED      - 1: residual add (ResNet) while the results are written back to the iact buffer
 ///   RESIDUAL_MULT_WIDTH   - Width of the signed factors of the residual add
+///   GLOBAL_POOLING        - 1: global average pooling behind the residual add (global_pooling_unit)
+///   GAP_MULT_WIDTH        - Width of the unsigned factor of the global average pooling
 ///   WGHT_PER_PE           - Weight words per PE
 ///   IACT_MEM_ADDR_WORDS   - Number of activation memory words
 ///   PSUM_MEM_ADDR_WORDS  - Number of partial-sum memory words
@@ -160,6 +162,8 @@ module OpenEye_FPGA #(
       parameter PSUM_DELAY_STAGES = 22,  // Delay of the psums between PEs and psum buffer, at least 1
       parameter RESIDUAL_ENABLED = 0,     // 1: build the residual add behind the packer (residual_add_unit)
       parameter RESIDUAL_MULT_WIDTH = 16, // Signed factors of the residual add
+      parameter GLOBAL_POOLING = 1,       // 1: build the global average pooling behind the residual add
+      parameter GAP_MULT_WIDTH = 16,      // Unsigned factor of the global average pooling
       parameter IACT_ADDR_PER_PE = 9,
       parameter PSUM_PER_PE = 32,
   `else
@@ -507,6 +511,7 @@ reg [1023:0] fst_path;
   wire fully_connected_layer;                                   // When 1: layer is a fully-connected (FC) layer; modifies iact packing and weight/psum addressing (from dma_storage).
   wire dw_mode;                                                 // When 1: layer is a depthwise convolution (DW) layer; modifies pe calculations.
   wire relu;                                                // 1: ReLU of the quantized results (from dma_storage, 0 with RELU_ENABLED = 0).
+  wire [DATA_IACT_BITWIDTH-1:0] relu_max;                   // Upper limit of the ReLU (ReLU6: quantized 6, else the largest value)
   wire pooling;                                             // 1: 2x2 max pooling of the quantized results (from dma_storage).
   reg [         BUFFER_WIDTH_IACT-1:0] iact_buffer_addr_reg      [IACT_RAM_CELLS-1:0]; // Per-cell read/write address; advanced by the sliding-window logic in CONVERT_IACT.
 
@@ -587,6 +592,16 @@ reg [1023:0] fst_path;
   wire                                               residual_read;      // The iact buffer reads a row of skip activations
   wire [BUFFER_WIDTH_IACT-1:0]                       residual_read_row;  // Row of that read within the part
   wire                                               residual_busy;      // Groups are in the residual add
+  // Global average pooling (gen_global_pooling) of the groups behind the residual add. Without
+  // GLOBAL_POOLING the registers are not sent (constant 0) and the logic is left out.
+  localparam integer GAP_PIXELS_WIDTH = SIZE_X_WIDTH + SIZE_Y_WIDTH;  // as in regmap.yaml
+  localparam integer GAP_SHIFT_WIDTH = $clog2(DATA_IACT_BITWIDTH + GAP_PIXELS_WIDTH + GAP_MULT_WIDTH + 1);  // as in regmap.yaml
+  wire                                               global_pooling;     // Register of the layer (dma_storage)
+  wire [GAP_PIXELS_WIDTH-1:0]                        gap_pixels_last;    // Pixels of a filter map - 1
+  wire [GAP_MULT_WIDTH-1:0]                          gap_mult;           // Factor of the sums (unsigned)
+  wire [GAP_SHIFT_WIDTH-1:0]                         gap_shift;          // Shift after the multiplication
+  wire                                               stored_result;      // stored_valid of a result (not of the flush)
+  wire                                               gap_busy;           // Results are in the global pooling
   wire [TURN_WIDTH-1:0]   psum_turn;         // Row of every package that stores the current results
   wire [TURN_WIDTH-1:0]   iact_store_turn;   // Row that stores the activation in iact_input_window_q
   wire                    iact_enc_done;     // The iacts of a computation are sent
@@ -1166,6 +1181,9 @@ end
   // The groups that are stored in the iact buffer: result_*, with the residual add behind it (gen_residual)
   wire                                                   stored_valid;
   wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0]          stored_data;
+  // The groups written to the iact buffer: stored_*, or the averages of gen_global_pooling
+  wire                                                   written_valid;
+  wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0]          written_data;
   wire                                                   packer_flush;
 
 
@@ -1875,8 +1893,8 @@ end
             fsm_cycle                  <= fsm_cycle + 1;
             iact_to_psum_trans_counter <= iact_to_psum_trans_counter + 1;
 
-            if (stored_valid) begin
-              iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1)*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)] <= stored_data;
+            if (written_valid) begin
+              iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1)*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)] <= written_data;
               for (b = 0; b < ((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1; b=b+1) begin
                 iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1-(b+1))*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)] <=
                 iact_buffer_data_w[(((8/WRITEBACK_WORDS)*IACT_RAM_CELLS)-1-b)*(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)+:(DATA_IACT_BITWIDTH*WRITEBACK_WORDS)];
@@ -2073,7 +2091,7 @@ end
   endgenerate
   assign result_valid = pool_layer ? pool_valid : packer_valid;
   assign result_data  = pool_layer ? pool_data : packer_data;
-  assign packer_flush = psum_done & !pool_busy & !residual_busy;
+  assign packer_flush = psum_done & !pool_busy & !residual_busy & !gap_busy;
   // Residual add: the skip activations lie in part residual_buffer in the same layout as the results, so
   // group g of RAM row r of the results is added to group g of row r there. Two rows are read ahead (rows
   // are written in order, so a row is always read before the results overwrite it, also in place).
@@ -2107,6 +2125,7 @@ end
       assign residual_read_row = next_row;
       assign residual_busy     = valid_s1 | valid_s2;
       assign stored_valid      = residual_on ? valid_s2 : result_valid;
+      assign stored_result     = residual_on ? valid_s2 : result_valid & !psum_done;
       assign stored_data       = residual_on ? sum : result_data;
 
       always @(posedge clk_i or negedge rst_n) begin
@@ -2170,12 +2189,50 @@ end
       assign residual_read_row = 0;
       assign residual_busy     = 0;
       assign stored_valid      = result_valid;
+      assign stored_result     = result_valid & !psum_done;
       assign stored_data       = result_data;
     end
   endgenerate
+  // Global average pooling of the stored groups (behind the residual add) or, for the quantized output,
+  // of the groups from the packer (the host adds the skip activations there). The averages of two filter
+  // pairs form one group; they replace the groups of the layer for the iact buffer and the output.
+  wire gap_layer = global_pooling;
+  wire gap_valid;
+  wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0] gap_data;
+  generate
+    if (GLOBAL_POOLING == 1) begin : gen_global_pooling
+      global_pooling_unit #(
+          .DATA_WIDTH  (DATA_IACT_BITWIDTH),
+          .PIXELS_WIDTH(GAP_PIXELS_WIDTH),
+          .MULT_WIDTH  (GAP_MULT_WIDTH),
+          .SHIFT_WIDTH (GAP_SHIFT_WIDTH)
+      ) global_pooling_unit_inst (
+          .clk_i        (clk_i),
+          .rst_n        (rst_n),
+          .clear_i      (status_reg_enable_reg),
+          .en_i         (!quant_stall),
+          .pixels_last_i(gap_pixels_last),
+          .mult_i       (gap_mult),
+          .shift_i      (gap_shift),
+          .valid_i      (gap_layer & packing & (quantize_output ? result_valid & !psum_done : stored_result)),
+          .data_i       (quantize_output ? result_data : stored_data),
+          .flush_i      (gap_layer & psum_done & !residual_busy),
+          .valid_o      (gap_valid),
+          .data_o       (gap_data),
+          .busy_o       (gap_busy)
+      );
+    end else begin : gen_no_global_pooling
+      assign gap_valid = 0;
+      assign gap_data  = 0;
+      assign gap_busy  = 0;
+    end
+  endgenerate
+  // Groups written to the iact buffer
+  assign written_valid = gap_layer ? gap_valid : stored_valid;
+  assign written_data  = gap_layer ? gap_data : stored_data;
   // The same groups for the quantized output (zeros while the packer is flushed)
-  wire packed_valid = packing & (result_valid | packer_flush);
-  wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0] packed_data = packer_flush ? 0 : result_data;
+  wire packed_valid = packing & ((gap_layer ? gap_valid : result_valid) | packer_flush);
+  wire [DATA_IACT_BITWIDTH*WRITEBACK_WORDS-1:0] packed_data = packer_flush ? 0 : gap_layer ? gap_data : result_data;
   psum_pipeline #(
       .CLUSTER_ROWS                  (CLUSTER_ROWS),
       .CLUSTER_COLUMNS               (CLUSTER_COLUMNS),
@@ -2235,6 +2292,7 @@ end
       .send_data_out(send_data_out),
       .quantize_output(quantize_output),
       .relu(relu),
+      .relu_max(relu_max),
       .quant_filter_cycles(quant_filter_cycles),
       .packed_valid_i(packed_valid),
       .packed_data_i(packed_data),
@@ -2646,8 +2704,11 @@ end
         .CLUSTER_ROWS            (CLUSTER_ROWS),
         .COMPUTE_CYCLE_WIDTH     (COMPUTE_CYCLE_WIDTH),
         .CYCLE_WIDTH             (CYCLE_WIDTH),
+        .DATA_IACT_BITWIDTH      (DATA_IACT_BITWIDTH),
         .DEPTHWISE_ENABLED       (DEPTHWISE_ENABLED),
         .FC_SIZE_WIDTH           (FC_SIZE_WIDTH),
+        .GAP_MULT_WIDTH          (GAP_MULT_WIDTH),
+        .GLOBAL_POOLING          (GLOBAL_POOLING),
         .IACT_ADDR_PER_PE        (IACT_ADDR_PER_PE),
         .IACT_RAM_CELLS          (IACT_RAM_CELLS),
         .KERNEL_WIDTH            (KERNEL_WIDTH),
@@ -2753,7 +2814,12 @@ end
         .residual_mult_b(residual_mult_b),
         .residual_shift(residual_shift),
         .residual_relu(residual_relu),
-        .relu(relu)
+        .relu(relu),
+        .relu_max(relu_max),
+        .global_pooling(global_pooling),
+        .gap_pixels_last(gap_pixels_last),
+        .gap_mult(gap_mult),
+        .gap_shift(gap_shift)
     );
 
 

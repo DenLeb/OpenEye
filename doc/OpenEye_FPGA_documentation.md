@@ -311,6 +311,8 @@ All other widths are localparams in `OpenEye_FPGA.v`, derived from these and fro
 | `RELU_ENABLED` | `1` | `1` sends the layer register `relu` (ReLU in `quantization_unit`), `0` drops it |
 | `RESIDUAL_ENABLED` | `0` | `1` builds the residual add (`gen_residual`, `residual_add_unit`, see 5.14); only with `BRANCHES > 1`. `0` drops the registers `residual_*` |
 | `RESIDUAL_MULT_WIDTH` | `16` | Width of the signed factors `residual_mult_a/b`; `residual_shift` has `$clog2(RESIDUAL_MULT_WIDTH + 9)` bits |
+| `GLOBAL_POOLING` | `1` | `1` builds the global average pooling (`global_pooling_unit`, see 5.15); `0` leaves it out and drops the registers `global_pooling` and `gap_*` |
+| `GAP_MULT_WIDTH` | `16` | Width of the unsigned factor `gap_mult`; `gap_shift` has `ceil(log2(DATA_IACT_BITWIDTH + SIZE_X_WIDTH + SIZE_Y_WIDTH + GAP_MULT_WIDTH + 1))` bits |
 | `PSUM_DELAY_STAGES` | `22` | Stages of the psum delay line in `OpenEye_Cluster`, at least 1. One stage works for a single cluster (MNIST, conv layers); with two cluster columns some runs hang with 1 stage, there the smallest value is not known |
 
 The first two are environment variables only and work through the `enable` expressions in `regmap.yaml`; a layer that needs a missing register raises a `ValueError`. `yosys/gatemate.mk` shows a configuration with all optional features off (GateMate A1, see [deployment](source/fpga/deployment.md)).
@@ -553,7 +555,7 @@ The last group are products of per-layer values. The RTL does not multiply value
 ```
 quantized = (quant_mant[f] * (p + quant_offset[f])) >>> quant_exp[f]
 ```
-This implements per-channel fixed-point linear quantization. With the layer register `relu` negative results become 0 (activation function ReLU). `RELU_ENABLED=0` drops the register.
+This implements per-channel fixed-point linear quantization. With the layer register `relu` negative results become 0 (activation function ReLU), and results above `relu_max` become `relu_max` (input `relu_max_i`). `relu_max` is 127 for a plain ReLU and the quantized 6 for ReLU6 (`max_value=6`, MobileNet); without `relu` it has no effect. `RELU_ENABLED=0` drops both registers.
 
 ### 5.13 Max-Pooling (`pooling_unit.v`)
 
@@ -593,6 +595,32 @@ Registers (only sent with `RESIDUAL_ENABLED=1` and `BRANCHES > 1`): `residual_ad
 Mapping (`execution_plan.py`): `_merge_add_layer` removes the add from the graph and notes `rel_layers["Residual"][main] = skip`; `_merge_relu_layer` does the same with a ReLU layer behind the add. The sum of a block may be the skip of the next one. Both results go to the host, which adds them and builds the next stream from the sum, if `RESIDUAL_ENABLED=0`, `BRANCHES=1`, one of the two layers sends its results to the host, main is split along the output rows or both use the same part of the iact buffer. Tiles along the filter sets stay on the chip; the add runs while the results of the last tile are written back.
 
 Not supported: an add of depthwise or dense layers or of the net input, pooling on main, inputs of different shapes (a stride needs a shortcut convolution).
+
+### 5.15 Global average pooling (`global_pooling_unit.v`)
+
+A Keras `GlobalAveragePooling2D` behind a convolution (or behind a residual add, then behind main) is an option of that convolution (`_merge_global_pooling_layer`, `rel_layers["Global_Pooling"]`, register `global_pooling`). The unit sits behind the residual add and the packer; it averages every channel over all pixels, so the layer writes `filter_slots` bytes (one pixel) to the iact buffer or, as last layer, to the DMA (always INT8).
+
+```
+out = sat((sum * gap_mult + 2**(gap_shift-1)) >>> gap_shift)     // INT8, rounded
+```
+
+The host sends `gap_pixels_last = x*y - 1` (no multiplication in the RTL), `gap_mult = round(2**gap_shift / pixels)` and `gap_shift = DATA_IACT_BITWIDTH - 1 + bitlength(pixels - 1)`. Scale of the next layer: `OPENEYE_GAP_SCALE` (test, default 1) multiplies the factor, so the saturation can be tested.
+
+| Stage | Function |
+|---|---|
+| 1 | Sums of the two filters of a word over the pixels of the filter pair (input layout: filter pair, y, x, filter within the pair) |
+| 2 | Product with `gap_mult` plus rounding constant |
+| 3 | Arithmetic shift and saturation |
+| 4 | Two results (two filter pairs) are joined to one 32-bit group; `flush_i` sends a single half at the end |
+
+`gap_busy` holds `packer_flush` until the last average has left the unit. With quantized output to the host the unit takes the packer data in front of the residual add, so a GAP behind an add that the host computes raises an error. Not supported: row tiles of a GAP layer (raises an error); filter-set tiles work.
+
+### 5.16 Host-side model rewrite (`model_rewrite.py`)
+
+`rewrite_model` runs before the topology is built (`load_benchmark_model`, `OpenEye_FPGA_tb.model_test`) and changes the Keras model only where the hardware needs it; the outputs stay equal (float):
+
+- **BatchNormalization** behind a Conv2D, DepthwiseConv2D or Dense (no activation in front, no other successor, channel axis) is folded into that layer: `w' = w * gamma / sigma`, `b' = (b - mean) * gamma / sigma + beta`, `sigma = sqrt(var + eps)`. There is no BN hardware.
+- **Kernels smaller than the stride** (ResNet: 1x1 shortcut with stride 2) are widened to the stride with zero taps; padding "same" gives the same results. The 1x1 kernel with stride 2 failed on 1x1 clusters and left the last column unused for even sizes. `tap_mask` marks the real taps; `DRAM.py` sets the others to 0 also with random test weights.
 
 ---
 

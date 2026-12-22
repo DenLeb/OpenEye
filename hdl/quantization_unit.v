@@ -9,7 +9,9 @@
 ///
 /// Requantizes a psum to OUT_WIDTH bits (used in psum_pipeline.v, TRANS_WORDS instances):
 ///   quantized_value = clamp((quant_mant * (psum_data + quant_offset)) >>> current_shift)
-/// With relu_i = 1 negative results become 0 (activation function ReLU).
+/// With relu_i = 1 negative results become 0 and results above relu_max_i become relu_max_i
+/// (activation function ReLU; ReLU6 with the quantized value of 6 as relu_max_i, plain ReLU with the
+/// largest value).
 /// It works in three register stages: 1. sum, 2. product, 3. arithmetic shift and saturation to the
 /// signed OUT_WIDTH range. A result appears three enabled cycles after its inputs; en_i = 0
 /// holds all stages. There is no valid output, the caller counts the cycles. The sum is one bit
@@ -31,6 +33,7 @@
 ///    quant_offset    - Offset of the filter, added before the multiplication (signed)
 ///    current_shift   - Arithmetic right shift after the multiplication
 ///    relu_i          - 1: negative results become 0; constant during a layer, so it is not delayed
+///    relu_max_i      - Upper limit with relu_i (not negative); constant during a layer
 ///    quantized_value - Saturated result, three enabled cycles after the inputs
 ///
 module quantization_unit #(
@@ -49,6 +52,7 @@ module quantization_unit #(
     input  wire signed [OFFSET_WIDTH-1:0] quant_offset,    // quantization offset (per filter)
     input  wire        [SHIFT_WIDTH-1:0]  current_shift,   // arithmetic right-shift amount
     input  wire                           relu_i,          // 1: ReLU, constant during a layer
+    input  wire        [OUT_WIDTH-1:0]    relu_max_i,      // upper limit with relu_i, constant during a layer
 
     output reg  signed [OUT_WIDTH-1:0]    quantized_value // saturated result, three enabled cycles after the inputs
 );
@@ -98,17 +102,20 @@ module quantization_unit #(
     end
 
     // ---------------------------------------------------------------
-    // Stage 3: quantized_value = clamp(prod_s2 >>> shift_s2), at least 0 with relu_i
+    // Stage 3: quantized_value = clamp(prod_s2 >>> shift_s2), 0 to relu_max_i with relu_i
     // ---------------------------------------------------------------
     wire signed [PROD_WIDTH-1:0] shifted = prod_s2 >>> shift_s2;
     // The value fits if all bits above the output sign bit equal the sign.
     wire fits = (shifted[PROD_WIDTH-1:OUT_WIDTH-1] == {(PROD_WIDTH-OUT_WIDTH+1){shifted[PROD_WIDTH-1]}});
+    // A positive result above the upper limit of the ReLU (relu_max_i is not negative)
+    wire above_max = !shifted[PROD_WIDTH-1] & (!fits | (shifted[OUT_WIDTH-1:0] > relu_max_i));
 
     always @(posedge clk_i or negedge rst_n) begin
         if (!rst_n) begin
             quantized_value <= {OUT_WIDTH{1'b0}};
         end else if (en_i) begin
             if (relu_i & shifted[PROD_WIDTH-1]) quantized_value <= {OUT_WIDTH{1'b0}};
+            else if (relu_i & above_max) quantized_value <= relu_max_i;
             else quantized_value <= fits ? shifted[OUT_WIDTH-1:0] : {shifted[PROD_WIDTH-1], {(OUT_WIDTH-1){!shifted[PROD_WIDTH-1]}}};
         end
     end

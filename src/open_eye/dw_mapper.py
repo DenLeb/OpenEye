@@ -174,6 +174,7 @@ class DWMapper(LayerMapper):
                 "store_in_psum": int(layer_params.store_in_psum),
                 "max_pooling": int(layer_params.max_pooling),
                 "relu": layer_params.relu,
+                "relu_max": layer_params.relu_max,
                 "fully_connected_layer": int(layer_params.fully_connected),
                 "choose_iact_buffer_output": int(layer_params.choose_iact_storage_output),
                 "choose_iact_buffer_input": int(layer_params.choose_iact_storage_input),

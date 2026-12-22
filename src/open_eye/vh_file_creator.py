@@ -138,6 +138,8 @@ def create_vh_file(openeye_parameter: object, filename: str = 'parameters.vh',
             txt_file.write(f"parameter PSUM_DELAY_STAGES = {openeye_parameter.PSUM_DELAY_STAGES},\n")
             txt_file.write(f"parameter RESIDUAL_ENABLED = {openeye_parameter.RESIDUAL_ENABLED},\n")
             txt_file.write(f"parameter RESIDUAL_MULT_WIDTH = {openeye_parameter.RESIDUAL_MULT_WIDTH},\n")
+            txt_file.write(f"parameter GLOBAL_POOLING = {openeye_parameter.GLOBAL_POOLING},\n")
+            txt_file.write(f"parameter GAP_MULT_WIDTH = {openeye_parameter.GAP_MULT_WIDTH},\n")
             txt_file.write(f"parameter IACT_ADDR_PER_PE = {openeye_parameter.Iacts_Addr_per_PE},\n")
             txt_file.write(f"parameter PSUM_PER_PE = {openeye_parameter.Psums_per_PE},\n")
     else:

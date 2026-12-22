@@ -43,6 +43,9 @@ lint_off -rule UNUSEDSIGNAL -file "*PE_cluster.v" -match "*'iact_pass_*"
 lint_off -rule UNUSEDSIGNAL -file "*PE.v" -match "*'iact_pass_*"
 // The registers of the residual add are only read with RESIDUAL_ENABLED=1 and BRANCHES > 1 (gen_residual).
 lint_off -rule UNUSEDSIGNAL -file "*OpenEye_FPGA.v" -match "*'residual_*"
+// The registers of the global average pooling are only read with GLOBAL_POOLING=1 (gen_global_pooling).
+lint_off -rule UNUSEDSIGNAL -file "*OpenEye_FPGA.v" -match "*'gap_*"
+lint_off -rule UNUSEDSIGNAL -file "*OpenEye_FPGA.v" -match "*'stored_result'"
 // dw_mode_w is only read by the dense state machine.
 lint_off -rule UNUSEDSIGNAL -file "*PE.v" -match "*'dw_mode_w'*"
 // Only the low bit of these psum ready vectors is read.

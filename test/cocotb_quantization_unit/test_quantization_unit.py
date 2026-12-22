@@ -5,7 +5,8 @@
 """Unit test of quantization_unit.v.
 
 Three pipeline stages: (mant * (psum + offset)) >>> shift, saturated to OUT_WIDTH bits;
-relu_i = 1 turns negative results into 0.
+relu_i = 1 turns negative results into 0 and limits them to relu_max_i (ReLU6; plain ReLU with the
+largest value). RELU=2 runs the ReLU with a random upper limit.
 en_i = 0 holds all stages. BREAK_REF=1 makes the reference wrong on purpose; the test must
 fail then (checker sanity).
 """
@@ -31,15 +32,17 @@ def rand_signed(width):
     return random.randint(-(1 << (width - 1)), (1 << (width - 1)) - 1)
 
 
-def reference(c, mant, psum, offset, shift, relu=0):
+def reference(c, mant, psum, offset, shift, relu=0, relu_max=None):
     value = (mant * (psum + offset)) >> shift  # Python >> on ints is arithmetic
     low, high = 0 if relu else -(1 << (c["OUT"] - 1)), (1 << (c["OUT"] - 1)) - 1
+    if relu and relu_max is not None:
+        high = relu_max
     return min(max(value, low), high)
 
 
 async def start(dut):
     cocotb.start_soon(Clock(dut.clk_i, 10, unit="ns").start())
-    for name in ("rst_n", "en_i", "quant_mant", "psum_data", "quant_offset", "current_shift", "relu_i"):
+    for name in ("rst_n", "en_i", "quant_mant", "psum_data", "quant_offset", "current_shift", "relu_i", "relu_max_i"):
         getattr(dut, name).value = 0
     await FallingEdge(dut.clk_i)
     dut.rst_n.value = 1
@@ -64,8 +67,11 @@ async def random_values_with_stalls(dut):
     c = config()
     broken = os.environ.get("BREAK_REF") == "1"
     await start(dut)
-    relu = int(os.environ.get("RELU") or 0)  # constant during a layer
-    dut.relu_i.value = relu
+    mode = int(os.environ.get("RELU") or 0)  # constant during a layer
+    relu, relu_max = int(mode > 0), (1 << (c["OUT"] - 1)) - 1
+    if mode == 2:
+        relu_max = random.randrange(relu_max + 1)
+    dut.relu_i.value, dut.relu_max_i.value = relu, relu_max
     pending, results = [], []
     for _ in range(1500):
         enable = random.random() < 0.7
@@ -73,7 +79,7 @@ async def random_values_with_stalls(dut):
         apply(dut, *inputs)  # inputs while en_i is low are random and must be ignored
         dut.en_i.value = int(enable)
         if enable:
-            pending.append(reference(c, *inputs, relu) + broken)
+            pending.append(reference(c, *inputs, relu, relu_max) + broken)
         await FallingEdge(dut.clk_i)
         if enable:
             results.append(dut.quantized_value.value.to_signed())
@@ -89,6 +95,7 @@ async def saturation(dut):
     await start(dut)
     dut.en_i.value = 1
     high, low = (1 << (c["OUT"] - 1)) - 1, -(1 << (c["OUT"] - 1))
+    dut.relu_max_i.value = high
     cases = [(1, high + 1, 0, 0, high), (1, low - 1, 0, 0, low), (-1, low, 0, 0, high), (1, 3 * high, 0, 0, high)]
     cases += [(1, high, 1, 0, high), (2, high, 0, 1, high), (1, -1, 0, 1, -1)]
     for mant, psum, offset, shift, expected in cases:
@@ -99,7 +106,10 @@ async def saturation(dut):
         dut.relu_i.value = 1
         await FallingEdge(dut.clk_i)
         assert dut.quantized_value.value.to_signed() == max(expected, 0), ("relu", mant, psum, offset, shift)
-        dut.relu_i.value = 0
+        dut.relu_max_i.value = high // 3  # ReLU6: also values beyond OUT_WIDTH stop at the limit
+        await FallingEdge(dut.clk_i)
+        assert dut.quantized_value.value.to_signed() == min(max(expected, 0), high // 3), ("relu6", mant, psum, offset, shift)
+        dut.relu_i.value, dut.relu_max_i.value = 0, high
 
 
 @cocotb.test()
@@ -142,7 +152,7 @@ def run_quant(tmp_path, widths, broken=False, testcase=None, relu=0):
 
 # (PSUM, MANT, OFFSET, SHIFT, OUT); 32/25/16/6/8 is close to the system configuration.
 @pytest.mark.parametrize("widths", [(32, 8, 16, 5, 8), (32, 25, 16, 6, 8), (20, 8, 8, 5, 8), (16, 8, 20, 4, 4), (24, 12, 16, 5, 12)])
-@pytest.mark.parametrize("relu", [0, 1])
+@pytest.mark.parametrize("relu", [0, 1, 2])
 def test_quantization_unit(tmp_path, widths, relu):
     run_quant(tmp_path, widths, relu=relu)
 

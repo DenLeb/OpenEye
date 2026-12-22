@@ -31,8 +31,8 @@ Tools (Vivado/Vitis **2025.2**; 2024.2 cannot build the embedded target):
 | What | Where | Notes |
 |---|---|---|
 | RTL | `hdl/` | `OpenEye_FPGA.v` is the top inside the IP |
-| IP update | `fpga/ip/update_ip.py IP_DIR`, then `vivado -mode batch -source fpga/ip/package_ip.tcl -tclargs IP_DIR 1.2` | copies RTL, generates `dma_storage.v`, headers, passes all parameters to the IP GUI |
-| IP repository | `/home/lebold/work/ip_repo/open_eye_mt_1.0` (version 1.2) | backup of old versions in `/home/lebold/work/ip_repo_backup` |
+| IP update | `fpga/ip/update_ip.py IP_DIR`, then `vivado -mode batch -source fpga/ip/package_ip.tcl -tclargs IP_DIR 1.4` | copies RTL, generates `dma_storage.v`, headers, passes all parameters to the IP GUI |
+| IP repository | `/home/lebold/work/ip_repo/open_eye_mt_1.0` (version 1.4) | backup of old versions in `/home/lebold/work/ip_repo_backup` |
 | Vivado project + build | `fpga/vivado/create_project.tcl` | options in the header of the script and in `fpga/vivado/README.md` |
 | TE0865 PS configuration | `fpga/vivado/boards/te0865_ps.tcl` | ZCU104/KV260 use board presets |
 | Vivado projects | `/home/lebold/work/openeye_<board>[_variant]` | table in section 5 |

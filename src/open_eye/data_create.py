@@ -35,6 +35,8 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
             - "Concat_Pool": two branches, pooling behind the concatenation, another Conv2D
             - "MaxPooling": Conv2D, 2x2 max pooling, Dense
             - "AveragePooling": as "MaxPooling" with 4x4 average pooling (not supported by the hardware yet)
+            - "GAP_Net": two Conv2D, global average pooling, Dense (GAP_RELU6, GAP_LAST)
+            - "ResNet", "MobileNet": ResNet for CIFAR and MobileNet v1 with global average pooling (RESNET_*, MOBILENET_*)
             - "MNIST", "MLP", "VGG-16", "SqueezeNet", "AlexNet": complete networks. MNIST_ALPHA, VGG_INPUT_SIZE, VGG_ALPHA,
               MLP_UNITS, SQUEEZENET_INPUT_SIZE, SQUEEZENET_ALPHA, ALEXNET_INPUT_SIZE and ALEXNET_ALPHA
               scale them down for short simulations
@@ -243,6 +245,81 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
                     x = tf.keras.layers.ReLU(name=f"relu_{block}")(x)
             model = tf.keras.Model(inputs=inputs, outputs=conv("final_output_conv2d", kernel)(x))
 
+        case "GAP_Net":
+            # Conv with ReLU (ReLU6 with GAP_RELU6=1), conv, global average pooling and a Dense layer.
+            # GAP_LAST=1 leaves out the Dense layer: the averages go to the host. GAP_FILTERS: filters of the
+            # second conv (default NUM_FILTERS).
+            act = "relu6" if int(os.getenv("GAP_RELU6") or 0) else "relu"
+            model.add(tf.keras.layers.Conv2D(filters, (kernelsize_x, kernelsize_y), padding="same", activation=act,
+                                             input_shape=(inputsize_x, inputsize_y, channels), name="first_conv2d"))
+            model.add(tf.keras.layers.Conv2D(int(os.getenv("GAP_FILTERS") or filters), (kernelsize_x, kernelsize_y),
+                                             padding="same", name="second_conv2d"))
+            model.add(tf.keras.layers.GlobalAveragePooling2D(name="global_average_pooling2d"))
+            if not int(os.getenv("GAP_LAST") or 0):
+                model.add(tf.keras.layers.Dense(outputsize, name="fc_dense"))
+        case "ResNet":
+            # ResNet for CIFAR (He et al. 2016, 6n+2 layers): 3x3 stem, RESNET_STAGES stages of RESNET_BLOCKS
+            # blocks (16, 32, 64 filters times RESNET_ALPHA; every stage after the first halves the size with a
+            # 1x1 shortcut conv), ReLU behind every add, global average pooling, Dense. RESNET_BN=1 (default) puts a
+            # BatchNormalization behind every conv, as in the paper (folded on the host, model_rewrite.py).
+            # RESNET_INPUT_SIZE (default 32); RESNET_BLOCKS=3 gives ResNet-20.
+            alpha = float(os.environ.get("RESNET_ALPHA", 0.25))
+            size = int(os.environ.get("RESNET_INPUT_SIZE", 32))
+            stages, blocks = int(os.environ.get("RESNET_STAGES", 3)), int(os.environ.get("RESNET_BLOCKS", 1))
+            width = lambda stage: max(int(16 * 2**stage * alpha), 2)
+            use_bn = int(os.environ.get("RESNET_BN", 1))
+
+            def conv(name, f, size_, stride=1, relu=False):
+                def apply(x):
+                    x = tf.keras.layers.Conv2D(f, size_, padding="same", strides=stride, name=name, use_bias=not use_bn)(x)
+                    if use_bn:
+                        x = tf.keras.layers.BatchNormalization(name=name.replace("conv2d", "bn"))(x)
+                    return tf.keras.layers.ReLU(name=name.replace("conv2d", "relu"))(x) if relu else x
+                return apply
+
+            inputs = tf.keras.Input(shape=(size, size, channels), name="input_layer")
+            x = conv("stem_conv2d", width(0), (3, 3), relu=True)(inputs)
+            for stage in range(stages):
+                for block in range(blocks):
+                    name, stride = f"s{stage}b{block}", 2 if stage and not block else 1
+                    path = conv(f"{name}_a_conv2d", width(stage), (3, 3), stride, relu=True)(x)
+                    path = conv(f"{name}_b_conv2d", width(stage), (3, 3))(path)
+                    skip = x if stride == 1 and int(x.shape[-1]) == width(stage) else conv(
+                        f"{name}_shortcut_conv2d", width(stage), (1, 1), stride)(x)
+                    x = tf.keras.layers.ReLU(name=f"{name}_relu")(tf.keras.layers.Add(name=f"{name}_add")([path, skip]))
+            x = tf.keras.layers.GlobalAveragePooling2D(name="global_average_pooling2d")(x)
+            model = tf.keras.Model(inputs=inputs, outputs=tf.keras.layers.Dense(outputsize, name="fc_dense")(x))
+        case "MobileNet":
+            # MobileNet v1 (Howard et al. 2017): 3x3 stem with stride 2, then MOBILENET_BLOCKS (default 13) blocks
+            # of a 3x3 depthwise and a 1x1 conv, each with BatchNormalization (MOBILENET_BN=1, default; folded on
+            # the host) and ReLU6, global average pooling, Dense. MOBILENET_ALPHA (default 0.25) scales the filters, MOBILENET_INPUT_SIZE
+            # (default 64) the input; the last feature map must keep at least 2x2 pixels.
+            alpha = float(os.environ.get("MOBILENET_ALPHA", 0.25))
+            size = int(os.environ.get("MOBILENET_INPUT_SIZE", 64))
+            schedule = [(64, 1), (128, 2), (128, 1), (256, 2), (256, 1), (512, 2)] + [(512, 1)] * 5 + [(1024, 2), (1024, 1)]
+            schedule = schedule[: int(os.environ.get("MOBILENET_BLOCKS", len(schedule)))]
+            use_bn = int(os.environ.get("MOBILENET_BN", 1))
+            bn = lambda name: [tf.keras.layers.BatchNormalization(name=name)] if use_bn else []
+            model.add(tf.keras.Input(shape=(size, size, channels)))
+            if use_bn:
+                stem = [tf.keras.layers.Conv2D(max(int(32 * alpha), 2), (3, 3), strides=2, padding="same", use_bias=False,
+                                               name="stem_conv2d"), *bn("stem_bn"), tf.keras.layers.ReLU(6.0, name="stem_relu")]
+            else:  # ReLU6 as activation argument
+                stem = [tf.keras.layers.Conv2D(max(int(32 * alpha), 2), (3, 3), strides=2, padding="same", activation="relu6",
+                                               name="stem_conv2d")]
+            for layer in stem:
+                model.add(layer)
+            for block, (f, stride) in enumerate(schedule, 1):
+                for layer in [
+                    tf.keras.layers.DepthwiseConv2D((3, 3), strides=stride, padding="same", use_bias=not use_bn,
+                                                    name=f"dw{block}_depthwise_conv2d"),
+                    *bn(f"dw{block}_bn"), tf.keras.layers.ReLU(6.0, name=f"dw{block}_relu"),
+                    tf.keras.layers.Conv2D(max(int(f * alpha), 2), (1, 1), padding="same", use_bias=not use_bn, name=f"pw{block}_conv2d"),
+                    *bn(f"pw{block}_bn"), tf.keras.layers.ReLU(6.0, name=f"pw{block}_relu"),
+                ]:
+                    model.add(layer)
+            model.add(tf.keras.layers.GlobalAveragePooling2D(name="global_average_pooling2d"))
+            model.add(tf.keras.layers.Dense(outputsize, name="fc_dense"))
         case "Conv_Pool_Conv_Pool_Conv":
             # As Conv_Pool_Conv with a second pool/conv pair: catches state that
             # the first pooling pass leaves behind for the second, as in MNIST.

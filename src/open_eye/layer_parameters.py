@@ -44,7 +44,8 @@ class LayerParameters:
     This class computes and stores all hardware configuration parameters required to execute
     a neural network layer on the OpenEye accelerator. It determines PE allocation, memory
     bandwidth requirements, execution cycles, and data routing for Conv2D, Depthwise Conv,
-    Dense and GEMM layers. Max pooling is an option of a conv layer (max_pooling).
+    Dense and GEMM layers. Max pooling and global average pooling are options of a conv layer
+    (max_pooling, global_pooling).
 
     Args:
         layer_parameters (list): Previously computed layer parameters (for inter-layer dependencies)
@@ -131,6 +132,13 @@ class LayerParameters:
         self.max_pooling = int(rel_layers.get("Pooling", {}).get(layer.name) == "max")  # 2x2, after quantization
         # Activation function, done by the quantizers (before pooling and the residual add)
         self.relu = int(layer.name in rel_layers.get("Relu", ()))
+        # Upper limit of the ReLU: the largest INT8 value, for ReLU6 the quantized value of 6 (see _relu_max)
+        self.relu_max = self._relu_max(layer, params) if self.relu else 0
+        # Global average pooling behind the residual add (global_pooling_unit.v), registers in _set_global_pooling
+        self.global_pooling = int(layer.name in rel_layers.get("Global_Pooling", ()))
+        self.gap_pixels_last = 0
+        self.gap_mult = 0
+        self.gap_shift = 0
         # Residual add (see execution_plan._merge_add_layer): out = sat((own * mult_a + skip * mult_b) >> shift)
         # of the quantized results. residual_add = 1: the hardware adds the skip activations from part
         # residual_buffer of the iact buffer while it writes the results back; 0: the host adds them.
@@ -283,6 +291,49 @@ class LayerParameters:
             f"in={tuple(self.input_shape)}, out={tuple(self.output_shape)}, "
             f"PEs={self.used_PEs_X}x{self.used_PEs_Y}, refreshes={self.Used_refreshes})"
         )
+
+    def _set_iact_parts(self):
+        """Parts of the iact buffer (choose_iact_storage_input/output) for conv, depthwise and dense layers."""
+        self.prev_layers = self.rel_layers["Previous_Layer"][self.layer_name]
+        self.next_layers = self.rel_layers["Next_Layer"][self.layer_name]
+        # 1. Determine input storage slot
+        if not self.prev_layers or "input_layer" in self.prev_layers[0]:
+            self.choose_iact_storage_input = 0
+        elif len(self.prev_layers) > 1:
+            self.choose_iact_storage_input = [
+                self.rel_layers["Next_Layer"][prev].index(self.layer_name)
+                if len(self.rel_layers["Next_Layer"][prev]) > 1
+                else self._get_prev_output_slot(prev)
+                for prev in self.prev_layers
+            ]
+        else:
+            prev = self.prev_layers[0]
+            prev_next = self.rel_layers["Next_Layer"][prev]
+            if len(prev_next) > 1:
+                self.choose_iact_storage_input = len(prev_next) - 1
+            else:
+                prev_prev = self.rel_layers["Previous_Layer"][prev][0]
+                if len(self.rel_layers["Next_Layer"][prev_prev]) > 1:
+                    self.choose_iact_storage_input = self.rel_layers["Next_Layer"][prev_prev].index(prev)
+                else:
+                    self.choose_iact_storage_input = 0
+
+        # 2. Determine output storage slot
+        if len(self.next_layers) > 1:
+            self.choose_iact_storage_output = len(self.next_layers) - 1
+        elif self.prev_layers and "input_layer" not in self.prev_layers[0]:
+            prev = self.prev_layers[0]
+            siblings = self.rel_layers["Next_Layer"][prev]
+            self.choose_iact_storage_output = siblings.index(self.layer_name) if len(siblings) > 1 else 0
+        else:
+            self.choose_iact_storage_output = 0
+
+        # Activations that are stored alone start in part 0 and may use the whole buffer.
+        shared_inputs, shared_outputs = self.rel_layers.get("Shared_Iacts", ((), ()))
+        if self.layer_name not in shared_inputs and not isinstance(self.choose_iact_storage_input, list):
+            self.choose_iact_storage_input = 0
+        if self.layer_name not in shared_outputs:
+            self.choose_iact_storage_output = 0
 
     def _get_prev_output_slot(self, prev_name):
         """Return the output storage slot index used by a preceding layer."""
@@ -585,44 +636,7 @@ class LayerParameters:
             self.iact_size_x = min(self.iact_size_x, used_x)
             self.input_shape = (self.input_shape[0], self.iact_size_x, *self.input_shape[2:])
 
-        # 1. Determine input storage slot
-        if not self.prev_layers or "input_layer" in self.prev_layers[0]:
-            self.choose_iact_storage_input = 0
-        elif len(self.prev_layers) > 1:
-            self.choose_iact_storage_input = [
-                self.rel_layers["Next_Layer"][prev].index(self.layer_name)
-                if len(self.rel_layers["Next_Layer"][prev]) > 1
-                else self._get_prev_output_slot(prev)
-                for prev in self.prev_layers
-            ]
-        else:
-            prev = self.prev_layers[0]
-            prev_next = self.rel_layers["Next_Layer"][prev]
-            if len(prev_next) > 1:
-                self.choose_iact_storage_input = len(prev_next) - 1
-            else:
-                prev_prev = self.rel_layers["Previous_Layer"][prev][0]
-                if len(self.rel_layers["Next_Layer"][prev_prev]) > 1:
-                    self.choose_iact_storage_input = self.rel_layers["Next_Layer"][prev_prev].index(prev)
-                else:
-                    self.choose_iact_storage_input = 0
-
-        # 2. Determine output storage slot
-        if len(self.next_layers) > 1:
-            self.choose_iact_storage_output = len(self.next_layers) - 1
-        elif self.prev_layers and "input_layer" not in self.prev_layers[0]:
-            prev = self.prev_layers[0]
-            siblings = self.rel_layers["Next_Layer"][prev]
-            self.choose_iact_storage_output = siblings.index(self.layer_name) if len(siblings) > 1 else 0
-        else:
-            self.choose_iact_storage_output = 0
-
-        # Activations that are stored alone start in part 0 and may use the whole buffer.
-        shared_inputs, shared_outputs = self.rel_layers.get("Shared_Iacts", ((), ()))
-        if self.layer_name not in shared_inputs and not isinstance(self.choose_iact_storage_input, list):
-            self.choose_iact_storage_input = 0
-        if self.layer_name not in shared_outputs:
-            self.choose_iact_storage_output = 0
+        self._set_iact_parts()
 
         # 3. Quantization parameters
         num_q = min(self.filters, len(self.quantize))
@@ -664,7 +678,9 @@ class LayerParameters:
     def _wants_quantized_output(self, params):
         """Whether this layer sends its results to the host and does that quantized."""
         has_next = bool(self.rel_layers["Next_Layer"][self.layer_name])
-        if not params.SERIAL or not (self.output_to_host if has_next else params.QUANTIZE_OUTPUT or self.max_pooling):
+        if not params.SERIAL or not (
+            self.output_to_host if has_next else params.QUANTIZE_OUTPUT or self.max_pooling or self.global_pooling
+        ):
             return False
         return True
 
@@ -703,8 +719,63 @@ class LayerParameters:
 
     def result_size(self):
         """(x, y) size of the quantized results, i.e. after pooling, of the layer or tile."""
+        if self.global_pooling:
+            return (1, 1)
         size = (int(self.psum_size_x), int(self.psum_size_y)) if self.use_layer_on_hw else tuple(self.output_shape[1:3])
         return tuple(s // 2 for s in size) if self.max_pooling else size
+
+    def _relu_max(self, layer, params):
+        """Upper limit of the ReLU of this layer as INT8 value.
+
+        Plain ReLU: the largest value. ReLU6: the quantized value of 6. A model with output scales gives
+        it as attribute relu6_max of the layer; the test nets have no scales, so OPENEYE_RELU6_MAX
+        (default 48) stands for it.
+        """
+        largest = (1 << (params.IACT_Bitwidth - 1)) - 1
+        if layer.name not in self.rel_layers.get("Relu6", ()):
+            return largest
+        value = getattr(layer, "relu6_max", None)
+        value = int(os.environ.get("OPENEYE_RELU6_MAX") or 48) if value is None else int(value)
+        if not 0 <= value <= largest:
+            raise ValueError(f"Layer '{layer.name}': the upper limit {value} of the ReLU6 is no INT8 value from 0 to {largest}.")
+        return value
+
+    def _set_global_pooling(self, params):
+        """Registers of the global average pooling: mult / 2^shift close to 1 / pixels.
+
+        OPENEYE_GAP_SCALE (default 1) scales the factor, i.e. the ratio of input and output scale of a
+        TFLite MEAN; the test nets use it to reach the saturation.
+        """
+        if not self.global_pooling:
+            return
+        pixels = int(self.psum_size_x) * int(self.psum_size_y)
+        if pixels < 2:
+            raise ValueError(f"Layer '{self.layer_name}': global pooling of a 1x1 feature map is not supported.")
+        width = params.GAP_MULT_WIDTH
+        scale = float(os.environ.get("OPENEYE_GAP_SCALE") or 1)
+        self.gap_shift = width - 1 + (pixels - 1).bit_length()
+        self.gap_mult = min(round(scale * (1 << self.gap_shift) / pixels), (1 << width) - 1)
+        self.gap_pixels_last = pixels - 1
+        product_width = params.IACT_Bitwidth + params.SIZE_X_WIDTH + params.SIZE_Y_WIDTH + width + 1
+        if self.gap_mult < 1 or self.gap_shift >= product_width:
+            raise ValueError(
+                f"Layer '{self.layer_name}': global pooling of {pixels} pixels needs factor {self.gap_mult} and shift "
+                f"{self.gap_shift}, which do not fit (GAP_MULT_WIDTH={width}, OPENEYE_GAP_SCALE={scale})."
+            )
+
+    def _check_global_pooling(self, params):
+        """Raise an error if the hardware cannot average the results of this layer."""
+        if not self.global_pooling:
+            return
+        if not params.SERIAL or not params.GLOBAL_POOLING:
+            raise ValueError(
+                f"Layer '{self.layer_name}' is followed by global average pooling, but the hardware has none (GLOBAL_POOLING=0)."
+            )
+        if self.residual_skip and self.output_to_host:
+            raise ValueError(
+                f"Layer '{self.layer_name}': global pooling behind a residual add that the host does is not supported "
+                "(needs RESIDUAL_ENABLED=1, BRANCHES=2 and the results of both layers on the chip)."
+            )
 
     def _check_pooling(self, params):
         """Raise an error if the hardware cannot pool the results of this layer."""
@@ -1058,6 +1129,8 @@ class LayerParameters:
         self.choose_iact_location()
         self._check_pooling(params)
         self._check_relu(params)
+        self._check_global_pooling(params)
+        self._set_global_pooling(params)
         self.psum_buffer_rows = self.psum_size_y  # output rows in the psum buffer: all rows, also for a tile
         if self.tile is not None:
             self._set_tile_shape()
@@ -1438,6 +1511,11 @@ class LayerParameters:
                 logger.info("%s: %d parts, (first filter set, sets) = %s", needs, len(parts), parts)
         if row_shapes is None and (parts is None or len(parts) == 1):
             return
+        if row_shapes is not None and self.global_pooling:
+            raise ValueError(
+                f"Layer '{self.layer_name}' must be split along its output rows, but global pooling needs all rows of a "
+                "filter at once. Increase BUFFER_WIDTH_IACT or BUFFER_WIDTH_PSUM."
+            )
         if row_shapes is not None and self.psum_rotation:
             self._without_psum_rotation(params)
 
@@ -1582,6 +1660,7 @@ class LayerParameters:
         self.next_layers = next_layers
         self.send_values_out = 1 if len(next_layers) == 0 else 0
         self.skipIact = int(not self._input_from_host())
+        self._set_iact_parts()  # behind a residual block the activations may lie in another part
 
         self.input_shape = in_shape
         self.kernel_shape = layer.kernel.shape

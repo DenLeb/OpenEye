@@ -21,6 +21,7 @@ import open_eye.DRAM as DRAM
 import open_eye.data_create as data_create
 import open_eye.generic_test_utils as gtu
 import open_eye.layer_parameters as lp
+import open_eye.model_rewrite as model_rewrite
 import open_eye.onnx2model as o2m
 import open_eye.open_eye_parameters as oep
 import open_eye.rtl_test_utils as rtl_test_utils
@@ -96,10 +97,22 @@ def envvars_to_vars():
 
 
 def _is_relu_layer(layer):
-    """A ReLU as a layer of its own (not the activation argument of a layer)."""
+    """A ReLU or ReLU6 as a layer of its own (not the activation argument of a layer)."""
     return isinstance(layer, tf.keras.layers.ReLU) or (
-        isinstance(layer, tf.keras.layers.Activation) and getattr(layer.activation, "__name__", "") == "relu"
+        isinstance(layer, tf.keras.layers.Activation) and getattr(layer.activation, "__name__", "") in ("relu", "relu6")
     )
+
+
+def _is_relu6_layer(layer):
+    """A ReLU layer with the upper limit 6 (MobileNet)."""
+    if isinstance(layer, tf.keras.layers.Activation):
+        return getattr(layer.activation, "__name__", "") == "relu6"
+    max_value = getattr(layer, "max_value", None)
+    return max_value is not None and float(max_value) == 6.0
+
+
+def _is_global_pooling_layer(layer):
+    return isinstance(layer, tf.keras.layers.GlobalAveragePooling2D)
 
 
 def truncate_model(model):
@@ -110,6 +123,7 @@ def truncate_model(model):
         for layer in layers
         if not isinstance(layer, (tf.keras.layers.Bidirectional, tf.keras.layers.Flatten, tf.keras.layers.Add))
         and not _is_relu_layer(layer)
+        and not _is_global_pooling_layer(layer)
         and "pooling" not in layer.name
     ]
 
@@ -191,24 +205,29 @@ def _merge_add_layer(layer, previous_layers, next_layers, residual, pooling, pos
 
 
 def layer_relus(model):
-    """Names of the layers with a ReLU as activation argument; other functions are left to the host."""
-    relus = set()
+    """Names of the layers with a ReLU and of those with a ReLU6 as activation argument.
+
+    Other functions are left to the host. The layers with ReLU6 are also in the first set.
+    """
+    relus, relu6s = set(), set()
     for layer in model.layers:
         if _is_relu_layer(layer) or not any(kind in layer.name for kind in ("conv", "dense")):
             continue
         function = getattr(getattr(layer, "activation", None), "__name__", "linear")
-        if function == "relu":
+        if function in ("relu", "relu6"):
             relus.add(layer.name)
+            if function == "relu6":
+                relu6s.add(layer.name)
         elif function != "linear":
             logger.warning("Activation '%s' of layer '%s' is not supported by the hardware and ignored.", function, layer.name)
-    return relus
+    return relus, relu6s
 
 
-def _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu):
+def _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu, relu6):
     """Remove a ReLU layer from the graph; the layer before it does the ReLU with its results.
 
-    Behind an add it is done after the add (residual_relu), else by the quantizers (relu). Max pooling
-    in between does not matter, the order gives the same values.
+    Behind an add it is done after the add (residual_relu), else by the quantizers (relu; ReLU6 also
+    in relu6). Max pooling in between does not matter, the order gives the same values.
     """
     name = layer.name
     prevs, nexts = previous_layers[name], next_layers[name]
@@ -221,13 +240,49 @@ def _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_re
         raise ValueError(f"ReLU layer '{name}': '{prev}' must not have other successors: {next_layers[prev]}.")
     if prev in residual and not nexts:
         raise ValueError(f"ReLU layer '{name}': a residual add as the last layer of the net is not supported.")
-    if any(getattr(layer, key, None) for key in ("max_value", "negative_slope", "threshold")):
-        raise ValueError(f"ReLU layer '{name}': max_value, negative_slope and threshold are not supported.")
+    is_relu6 = _is_relu6_layer(layer)
+    if any(getattr(layer, key, None) for key in ("negative_slope", "threshold")) or (
+        getattr(layer, "max_value", None) is not None and not is_relu6
+    ):
+        raise ValueError(f"ReLU layer '{name}': negative_slope, threshold and a max_value other than 6 are not supported.")
+    if is_relu6 and prev in residual:
+        raise ValueError(f"ReLU layer '{name}': a ReLU6 behind a residual add is not supported.")
     del previous_layers[name], next_layers[name]
     next_layers[prev] = nexts
     for nxt in nexts:
         previous_layers[nxt] = [prev if q == name else q for q in previous_layers[nxt]]
     (residual_relu if prev in residual else relu).add(prev)
+    if is_relu6:
+        relu6.add(prev)
+
+
+def _merge_global_pooling_layer(layer, previous_layers, next_layers, residual, pooling, global_pooling):
+    """Remove a GlobalAveragePooling2D layer from the graph; the conv layer before it does the pooling.
+
+    The hardware averages the results of a layer behind the residual add (global_pooling_unit), so it is
+    an option of that layer, like max pooling. Behind an add the layer before it is main (see _merge_add_layer).
+    """
+    name = layer.name
+    prevs, nexts = previous_layers[name], next_layers[name]
+    prev = prevs[0] if prevs else None
+    if prev is None or "conv" not in prev or "depthwise" in prev:
+        raise ValueError(
+            f"Global pooling layer '{name}' follows {prev or 'the model input'}; it is only supported directly after a "
+            "Conv2D layer or a residual add."
+        )
+    if next_layers[prev] != [name]:
+        raise ValueError(f"Global pooling layer '{name}': '{prev}' must not have other successors: {next_layers[prev]}.")
+    if prev in pooling:
+        raise ValueError(f"Global pooling layer '{name}': '{prev}' is already followed by max pooling.")
+    if prev in residual and not nexts:
+        raise ValueError(f"Global pooling layer '{name}': a residual add in the last layer of the net is not supported.")
+    if getattr(layer, "data_format", "channels_last") != "channels_last":
+        raise ValueError(f"Global pooling layer '{name}': only channels_last is supported.")
+    del previous_layers[name], next_layers[name]
+    next_layers[prev] = nexts
+    for nxt in nexts:
+        previous_layers[nxt] = [prev if q == name else q for q in previous_layers[nxt]]
+    global_pooling.add(prev)
 
 
 def data_successors(rel_layers, name):
@@ -242,7 +297,8 @@ def build_layer_topology(model):
     'Pooling' holds the layers whose results are pooled, with the kind of pooling. For a
     concatenation it only means that its inputs are pooled. 'Residual' maps a conv layer that does
     a residual add to the layer whose results it adds (see _merge_add_layer); 'Residual_Relu' holds
-    those with a ReLU behind the add, 'Relu' the layers with a ReLU of their own results.
+    those with a ReLU behind the add, 'Relu' the layers with a ReLU of their own results ('Relu6' those
+    of them with the upper limit 6), 'Global_Pooling' the layers whose results are averaged.
     """
     previous_layers = {layer.name: [] for layer in model.layers}
     next_layers = {layer.name: [] for layer in model.layers}
@@ -269,15 +325,16 @@ def build_layer_topology(model):
             previous_layers[nxt] = [q for q in previous_layers[nxt] if q != name] + prevs
 
     # A ReLU directly behind a conv or dense layer first, so that a pooling layer behind it finds that layer.
-    residual, residual_relu, relu = {}, set(), layer_relus(model)
+    residual, residual_relu = {}, set()
+    relu, relu6 = layer_relus(model)
     for layer in model.layers:
         if _is_relu_layer(layer) and any(kind in "".join(previous_layers[layer.name]) for kind in ("conv", "dense")):
-            _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu)
+            _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu, relu6)
 
     pooling = {}
     concat_axes = {layer.name: layer.axis for layer in model.layers if isinstance(layer, tf.keras.layers.Concatenate)}
     for layer in model.layers:
-        if "pooling" in layer.name:
+        if "pooling" in layer.name and not _is_global_pooling_layer(layer):
             _merge_pooling_layer(layer, previous_layers, next_layers, pooling, concat_axes)
 
     position = {layer.name: index for index, layer in enumerate(model.layers)}
@@ -285,11 +342,18 @@ def build_layer_topology(model):
         if isinstance(layer, tf.keras.layers.Add):
             _merge_add_layer(layer, previous_layers, next_layers, residual, pooling, position)
         elif _is_relu_layer(layer) and layer.name in previous_layers:
-            _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu)
+            _merge_relu_layer(layer, previous_layers, next_layers, residual, residual_relu, relu, relu6)
+
+    # Global pooling last: behind an add it follows main only after the add is merged.
+    global_pooling = set()
+    for layer in model.layers:
+        if _is_global_pooling_layer(layer):
+            _merge_global_pooling_layer(layer, previous_layers, next_layers, residual, pooling, global_pooling)
 
     return {
         "Previous_Layer": previous_layers, "Next_Layer": next_layers, "Pooling": pooling,
-        "Residual": residual, "Residual_Relu": residual_relu, "Relu": relu,
+        "Residual": residual, "Residual_Relu": residual_relu, "Relu": relu, "Relu6": relu6,
+        "Global_Pooling": global_pooling,
     }
 
 
@@ -298,6 +362,13 @@ def _log_relu(calculated_results, lpar):
     psums = calculated_results.values() if isinstance(calculated_results, dict) else calculated_results
     values = np.concatenate([np.asarray(p).ravel() for p in psums])
     logger.info("ReLU of %s: %d of %d results clipped.", lpar.layer_name, int((values < 0).sum()), values.size)
+    if lpar.relu_max < 127:  # ReLU6: the largest INT8 value is plain ReLU
+        plain = copy.copy(lpar)
+        plain.relu = 0
+        quantized = slo.quantize_dict(calculated_results, plain)
+        quantized = np.concatenate([np.asarray(q).ravel() for q in (quantized.values() if isinstance(quantized, dict) else quantized)])
+        logger.info("ReLU6 of %s: %d of %d results limited to %d.", lpar.layer_name, int((quantized > lpar.relu_max).sum()),
+                    quantized.size, lpar.relu_max)
 
 
 def build_edge_to_slot_map(rel_layers):
@@ -464,6 +535,7 @@ def load_benchmark_model(
         model = SimpleMNISTConvNet()
         model = o2m.get_model(model)
 
+    model = model_rewrite.rewrite_model(model)
     rel_layers = build_layer_topology(model)
     trunc_model = truncate_model(model)
 
@@ -700,7 +772,7 @@ def precompute_model_artifacts(
         quantized_results = calculated_results
         target_slots: list[tuple[str, int]] = []
         if lpar.quantize_output:
-            quantized_results = slo.quantize_results(calculated_results, lpar)
+            quantized_results = slo.global_average_pool(slo.quantize_results(calculated_results, lpar), lpar)
         if lpar.relu:
             _log_relu(calculated_results, lpar)
         forward_results = quantized_results  # activations of the next layers
@@ -713,6 +785,10 @@ def precompute_model_artifacts(
                 forward_results = slo.residual_add(quantized_results, residual_skip_results[lpar.residual_skip], lpar)
                 if lpar.residual_add:
                     quantized_results = forward_results
+            if lpar.global_pooling:
+                # Behind the residual add (global_pooling_unit); the host never adds before it
+                forward_results = slo.global_average_pool(forward_results, lpar)
+                quantized_results = slo.global_average_pool(quantized_results, lpar)
 
             if "concat" in layer_name:
                 # Concat does not run on hardware; forward each incoming branch's preloaded

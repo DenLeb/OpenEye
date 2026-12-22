@@ -311,6 +311,9 @@ class OpenEyeParameters(object):
         # results back (residual_add_unit.v). 0: the host adds them.
         self.RESIDUAL_ENABLED = int(os.getenv("RESIDUAL_ENABLED") or 0)
         self.RESIDUAL_MULT_WIDTH = int(os.getenv("RESIDUAL_MULT_WIDTH") or 16)  # Signed factors of both operands
+        # Global average pooling behind the residual add (global_pooling_unit.v): 1 builds it, 0 leaves it out
+        self.GLOBAL_POOLING = int(os.getenv("GLOBAL_POOLING") or 1)
+        self.GAP_MULT_WIDTH = int(os.getenv("GAP_MULT_WIDTH") or 16)  # Unsigned factor of the averages
 
         # Cycles the psums are delayed between the PEs and the psum buffer, at least 1.
         self.PSUM_DELAY_STAGES = int(os.getenv("PSUM_DELAY_STAGES") or 22)

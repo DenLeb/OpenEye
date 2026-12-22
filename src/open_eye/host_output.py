@@ -22,6 +22,8 @@ def tile_region(layer_params, part):
     filters = part.output_filters or (0, int(layer_params.filters))
     if layer_params.fully_connected:
         return filters, (0, 1)
+    if getattr(layer_params, "global_pooling", 0):
+        return filters, (0, 1)  # one average per filter, tiles only along the filters
     first_row, rows = part.tile or (0, int(layer_params.psum_size_y))
     return filters, (first_row // 2, rows // 2) if layer_params.max_pooling else (first_row, rows)
 

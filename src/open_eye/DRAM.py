@@ -193,6 +193,10 @@ class DRAMContents:
                     quant_w[sparse_mask] = 0
                 else:
                     _replace_zeros_with_unit_signs(quant_w, rng)
+                tap_mask = getattr(layers_seq[layer_idx], "tap_mask", None)
+                if tap_mask is not None:
+                    # Taps of a widened kernel (model_rewrite.py) stay 0; mask is (kx, ky), quant_w (.., ky, kx)
+                    quant_w[:, :, ~np.asarray(tap_mask).T] = 0
 
                 self.weights[name] = quant_w
                 # Hardware test pattern: constant bias = 1 per filter

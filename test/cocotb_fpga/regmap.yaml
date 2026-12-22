@@ -86,3 +86,9 @@ registers:
   - {name: residual_relu, width: 1, enable: int(RESIDUAL_ENABLED) and int(BRANCHES) > 1}
   # ReLU of the quantized results of a layer (quantization_unit.v)
   - {name: relu, width: 1, enable: int(RELU_ENABLED)}
+  - {name: relu_max, width: int(DATA_IACT_BITWIDTH), enable: int(RELU_ENABLED)}
+  # Global average pooling behind the residual add (global_pooling_unit.v): sat((sum * gap_mult + round) >> gap_shift)
+  - {name: global_pooling, width: 1, enable: int(GLOBAL_POOLING)}
+  - {name: gap_pixels_last, width: int(SIZE_X_WIDTH) + int(SIZE_Y_WIDTH), enable: int(GLOBAL_POOLING)}
+  - {name: gap_mult, width: int(GAP_MULT_WIDTH), enable: int(GLOBAL_POOLING)}
+  - {name: gap_shift, width: ceil(log2(int(DATA_IACT_BITWIDTH) + int(SIZE_X_WIDTH) + int(SIZE_Y_WIDTH) + int(GAP_MULT_WIDTH) + 1)), enable: int(GLOBAL_POOLING)}

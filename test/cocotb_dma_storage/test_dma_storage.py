@@ -19,14 +19,16 @@ FEATURES_ON = {
     "BRANCHES": "2", "STRIDE_ENABLED": "1", "DEPTHWISE_ENABLED": "1", "MAX_POOLING": "1", "AVERAGE_POOLING": "0",
     "CLUSTER_ROWS": "2", "CLUSTER_COLUMNS": "2", "BUFFER_WIDTH_IACT": "17", "BUFFER_WIDTH_PSUM": "19",
     "BUFFER_WIDTH_WGHT": "19", "CHANNEL_CYCLE_WIDTH": "12", "LIMIT_SIZE_IACT": "18", "LIMIT_SIZE_PSUM": "16",
-    "RESIDUAL_ENABLED": "1", "RELU_ENABLED": "1",
+    "RESIDUAL_ENABLED": "1", "RELU_ENABLED": "1", "GLOBAL_POOLING": "1",
 }
 FEATURES_OFF = FEATURES_ON | {
     "BRANCHES": "1", "STRIDE_ENABLED": "0", "DEPTHWISE_ENABLED": "0", "MAX_POOLING": "0", "RESIDUAL_ENABLED": "0", "RELU_ENABLED": "0",
+    "GLOBAL_POOLING": "0",
 }
 OPTIONAL = {"stride_x", "dw_mode", "max_pooling", "choose_iact_buffer_output",
             "choose_iact_buffer_input", "concat_limit", "residual_add", "residual_buffer",
-            "residual_mult_a", "residual_mult_b", "residual_shift", "residual_relu", "relu"}
+            "residual_mult_a", "residual_mult_b", "residual_shift", "residual_relu", "relu", "relu_max",
+            "global_pooling", "gap_pixels_last", "gap_mult", "gap_shift"}
 
 
 def set_configuration(monkeypatch, config, dma_bitwidth):
