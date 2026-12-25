@@ -1273,6 +1273,9 @@ class LayerParameters:
         )
         if is_depthwise:
             self.used_wght_per_PE = self.used_iact_per_PE
+            # Every channel group has its own weights: one load per group, not the conv count above.
+            self.wght_transmissions_pe = self.iact_transmissions_pe
+            self.needed_wght_transmissions = self.wght_transmissions_pe * self.wght_transmissions_glb
 
         # === Phase 9: Finalize calculations ===
         self.calculate_transmission_cycles(params)
@@ -1285,9 +1288,7 @@ class LayerParameters:
         if self.tile is None:
             self._split_into_tiles(
                 params,
-                None
-                if is_depthwise
-                else lambda shape: LayerParameters(
+                lambda shape: LayerParameters(
                     layer_parameters, layer, params, self.rel_layers, self.layer_number_in_model, tile=shape
                 ),
             )
@@ -1373,8 +1374,14 @@ class LayerParameters:
         rows = params.iact_buffer_values(parts) // (self.iact_size_x * self.padded_channels)
         # ADDRWIDTH of iact_stream_constructor; iact_buffer_words_per_write has the same width
         words = (1 << (params.BUFFER_WIDTH_IACT + 5 - math.ceil(math.log2(params.Clusters)))) - 1
-        constructor_rows = words // (self.iact_repetitions_per_write * self.stored_channel_groups())
-        return min(rows, constructor_rows - 2 * self.padding_y), min(rows, constructor_rows)
+        per_row = self.iact_repetitions_per_write * self.stored_channel_groups()
+        if "depthwise" in self.layer_name:
+            per_row *= params.NUM_GLB_IACT  # see iact_buffer_words_per_write
+        constructor_rows = words // per_row
+        # The whole layer reads the padding rows and, with a stride, possibly rows behind the last
+        # kernel (y_size in _write_conv_common); a later tile reads only its own input rows.
+        extra = max(2 * self.padding_y, (self.psum_size_y - 1) * self.strideY + self.kernel_size[1] - self.iact_size_y)
+        return min(rows, constructor_rows - extra), min(rows, constructor_rows)
 
     def _split_rows(self, params, max_rows=None, needs=None, to_host=False):
         """Split the layer along y if its activations do not fit into the buffers.
@@ -1467,22 +1474,19 @@ class LayerParameters:
           in the same order as without tiling, and are written to the iact buffer once, after
           the last tile. If they do not fit, needs_host_output is set.
         """
-        if not params.SERIAL or "depthwise" in self.layer_name or self.gemm_mode:
+        if not params.SERIAL or self.gemm_mode:
             if params.SERIAL:
                 self._split_filter_sets(params, 1)  # raises if the weights do not fit
-            if params.SERIAL and "depthwise" in self.layer_name:
-                # Depthwise is not tiled yet: all results must fit into the psum buffer.
-                needed = self.psum_size_y * self.iact_x_line_repetitions * self.filter_slots
-                if needed > 1 << params.BUFFER_WIDTH_PSUM:
-                    raise ValueError(
-                        f"Layer '{self.layer_name}' needs {needed} psum addresses, but there are only "
-                        f"{1 << params.BUFFER_WIDTH_PSUM}; depthwise layers are not tiled. Increase BUFFER_WIDTH_PSUM."
-                    )
             return
-        total_sets = self.needed_psum_transmissions if self.fully_connected else self.needed_wght_cycles
+        is_depthwise = "depthwise" in self.layer_name
+        # Depthwise layers are split along their output rows only: a part of the channel groups would
+        # need its activations from another place in the iact buffer. All channels form one "set".
+        total_sets = 1 if is_depthwise else self.needed_psum_transmissions if self.fully_connected else self.needed_wght_cycles
         rows = 1 if self.fully_connected else self.psum_size_y
         # Psum buffer addresses of one output row of one filter set
-        row_words = self.used_psum_per_PE * (1 if self.fully_connected else self.iact_x_line_repetitions)
+        row_words = (self.filter_slots if is_depthwise else self.used_psum_per_PE) * (
+            1 if self.fully_connected else self.iact_x_line_repetitions
+        )
         to_host = self.output_to_host or not self.next_layers
         # With psum rotation every psum buffer holds only every psum_rotation_rows-th output row.
         rotation = self.psum_rotation_rows
@@ -1546,7 +1550,7 @@ class LayerParameters:
             tile.filter_sets = parts[part]
             tile.needed_cycles = tile.needed_cycles * sets // total_sets
             tile.needed_refreshes_mx = [[r * sets // total_sets for r in tile.needed_refreshes_mx[0]]]
-            if not self.fully_connected:
+            if not self.fully_connected and not is_depthwise:
                 tile.needed_wght_cycles = sets
                 tile.iact_read_limit = [*self.iact_read_limit[:2], sets - 1, *self.iact_read_limit[3:]]
             tile.skipIact = int(self.skipIact or (index > 0 and order[index - 1][0] == row))
@@ -1587,7 +1591,9 @@ class LayerParameters:
         The tile uses the psum buffer like a layer that has only the filters and rows of the tile.
         """
         first_set, sets = self.filter_sets
-        if self.fully_connected:
+        if "depthwise" in self.layer_name:
+            set_size = self.filter_slots  # one set: all channels
+        elif self.fully_connected:
             set_size = self.used_psum_per_PE * params.Clusters_X
         else:
             set_size = self.used_psum_per_PE * self.different_kernels_per_calculation
@@ -1620,7 +1626,7 @@ class LayerParameters:
 
     def wght_transmissions(self):
         """Indices of the weight loads in this transmission: filter set outside, input channels inside."""
-        if self.filter_sets is None:
+        if self.filter_sets is None or "depthwise" in self.layer_name:
             return range(int(self.needed_wght_transmissions))
         first, sets = self.filter_sets
         return range(int(first * self.diff_iact_layer), int((first + sets) * self.diff_iact_layer))

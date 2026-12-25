@@ -234,6 +234,27 @@ class DwPePsumReference(ConvPePsumReference):
         """Every transmission computes all filters."""
         return np.ones(self.filters, dtype=bool)
 
+    def stored_results(self):
+        """Yield (cl_x, cl_y, psum port, address, (filter, x, y)) of every result in the psum buffer.
+
+        Unlike a conv, the channel groups hold different filters and do not add up: every pass has
+        its own addresses. Address of the untiled layer: output row, x block, channel group, psum
+        of the PE (innermost). There is no psum rotation.
+        """
+        ports = [
+            (cl_x, cl_y, pe_x)
+            for cl_x, cl_y, pe_y, pe_x in np.argwhere(self.active == 1).tolist()
+            if pe_y == 0 and cl_y % self.rows_of_clusters == 0
+        ]
+        for pass_idx in range(self.num_passes):
+            step, group = divmod(pass_idx, self.channel_groups)
+            page = (step + self.first_out_y * self.x_blocks) * self.channel_groups + group
+            for cl_x, cl_y, pe_x in ports:
+                filters, _, _, out_x, out_y = self.locate(pass_idx, cl_x, cl_y, pe_x, 0)
+                for psum, filt in enumerate(filters):
+                    used = filt < self.filters and out_x < self.out_x
+                    yield cl_x, cl_y, pe_x, page * self.num_psums + psum, (filt, out_x, out_y) if used else None
+
     def locate(self, pass_idx, cl_x, cl_y, pe_x, pe_y):
         """Return (filter indices, channel indices, kernel column, out x, out y)."""
         # With one filter set the pass order of the conv applies; the filters are the channels.
