@@ -74,7 +74,15 @@ The PEs of a cluster get streams of different length (fewer words where more zer
 `create_complete_wght_stream` interleaves them up to the longest one; it used to cut all of them to the
 length of the first PE.
 
-Open: `PARALLEL_MACS = 2` with random zero weights still fails (rows may end in the middle of a word).
+With `PARALLEL_MACS > 1` (fixed 2026-12-24) `data_pipeline_wght.v` advances `overhead_reg` by
+`PARALLEL_MACS + overhead` per word and rewrites only the overhead of lane 0. A padding sub-word (see "Row
+padding") therefore counts as a position and moves the row end: with random zeros the following rows were
+decoded shifted (PE psum mismatch). `_encode_region` sends a row as a whole number of words instead: if the
+number of entries is no multiple of `PARALLEL_MACS`, skipped zeros are sent as explicit zero weights, by
+preference one that follows another skipped zero (overhead >= 1, never position 0 of a row). Padding remains
+only for rows without any skipped zero. With `PARALLEL_MACS = 1` the stream is unchanged (byte-identical).
+Tested: `test_sparse_weights.py` cases `parallel_macs2` and `parallel_macs2_2x2`, and the small VGG-16 (70 %
+zeros) on 1x1, 1x2, 2x1 and 2x2 with `PARALLEL_MACS=2`, chained and isolated, and on the KV260.
 
 ## The two scratchpads
 

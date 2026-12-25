@@ -89,7 +89,7 @@
 ///   IACT_ADDR_WORDS      - Input activation address scratchpad depth
 ///   IACT_DATA_WORDS      - Input activation data scratchpad depth
 ///   WGHT_ADDR_WORDS      - Weight address scratchpad depth
-///   WGHT_DATA_WORDS      - Weight data scratchpad depth
+///   WGHT_DATA_WORDS      - Weight data scratchpad depth (192 / PARALLEL_MACS words)
 ///   PSUM_WORDS           - Partial sum scratchpad depth
 ///   
 /// Ports:
@@ -182,7 +182,7 @@ module PE_cluster #(
     parameter  IACT_ADDR_WORDS        = 9,
     parameter  IACT_DATA_WORDS        = 16,
     parameter  WGHT_ADDR_WORDS        = 64,
-    parameter  WGHT_DATA_WORDS        = 192,
+    parameter  WGHT_DATA_WORDS        = 192 / PARALLEL_MACS,  // the mapper fills 192 / PARALLEL_MACS words
     parameter  PSUM_WORDS             = 32,
     parameter  PE_ROWS                = 3,
     parameter  PE_COLUMNS             = 4,

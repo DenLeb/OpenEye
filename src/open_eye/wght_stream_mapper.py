@@ -637,75 +637,105 @@ class ConvWghtStreamMapper(WghtStreamMapper):
         # (after a nonzero last but one weight) is carried into the next region.
         max_overhead = 2 ** (int(params.WGHT_WOH_Bitwidth) - int(params.WGHT_Bitwidth)) - 1
 
-        def skip(val):
-            last_of_region = filters + diff_kernels == end_filter
-            return (val == 0 and params.SPARSITY_EN and overhead_counter < max_overhead
-                    and not (last_of_region and overhead_counter > 0))
-
+        # Walk the weights in the order of the PE (regions: one iact, all its filters) and collect
+        # (value, forced) per region; forced entries (outside the weight array) are always sent.
+        regions = [[]]
         if isinstance(dram, np.ndarray) and dram.ndim == 4:
             d0, d1, d2, d3 = dram.shape
             valid_kr = 0 <= kernel_row < d3
             dram_kr = dram[:, :, :, kernel_row] if valid_kr else None
 
-            for _ in range(amount_of_words):
-                for _ in range(parallel_macs):
-                    if channel != channel_limit:
-                        w_idx = spad_position // parallel_macs
-                        m_idx = spad_position % parallel_macs
-                        if valid_kr and (0 <= channel < d0) and (0 <= filters < d1) and (0 <= kernel_x < d2):
-                            val = int(dram_kr[channel, filters, kernel_x])
-                            spad_storage[w_idx][m_idx][0] = val
-                            if skip(val):
-                                overhead_counter += 1
-                            else:
-                                spad_storage[w_idx][m_idx][1] = overhead_counter
-                                spad_position += 1
-                                overhead_counter = 0
-                        else:
-                            spad_storage[w_idx][m_idx][0] = 0
-                            spad_position += 1
+            def weight(ch, f, kx):
+                if valid_kr and (0 <= ch < d0) and (0 <= f < d1) and (0 <= kx < d2):
+                    return int(dram_kr[ch, f, kx])
+                return None
+        else:
+            def weight(ch, f, kx):
+                try:
+                    return int(dram[ch][f][kx][kernel_row])
+                except IndexError:
+                    return None
 
-                        filters += diff_kernels
-                        if filters == end_filter:
-                            filters = start_current_repetition
-                            channel += 1
-                            spad_position += spad_position % parallel_macs
+        for _ in range(amount_of_words * parallel_macs):
+            if channel == channel_limit:
+                break
+            val = weight(channel, filters, kernel_x)
+            regions[-1].append((0, True) if val is None else (val, False))
+            filters += diff_kernels
+            if filters == end_filter:
+                filters = start_current_repetition
+                channel += 1
+                regions.append([])
+            if channel == used_channels_end:
+                channel = channel_offset
+                kernel_x += 1
 
-                        if channel == used_channels_end:
-                            channel = channel_offset
-                            kernel_x += 1
-
-            return spad_storage
-
-        for _ in range(amount_of_words):
-            for _ in range(parallel_macs):
-                if channel != channel_limit:
-                    w_idx = spad_position // parallel_macs
-                    m_idx = spad_position % parallel_macs
-                    try:
-                        val = int(dram[channel][filters][kernel_x][kernel_row])
-                        spad_storage[w_idx][m_idx][0] = val
-                        if skip(val):
-                            overhead_counter += 1
-                        else:
-                            spad_storage[w_idx][m_idx][1] = overhead_counter
-                            spad_position += 1
-                            overhead_counter = 0
-                    except IndexError:
-                        spad_storage[w_idx][m_idx][0] = 0
-                        spad_position += 1
-
-                    filters += diff_kernels
-                    if filters == end_filter:
-                        filters = start_current_repetition
-                        channel += 1
-                        spad_position += spad_position % parallel_macs
-
-                    if channel == used_channels_end:
-                        channel = channel_offset
-                        kernel_x += 1
-
+        spad_position = 0
+        carry = 0
+        for region in regions:
+            if not region:
+                continue
+            entries, carry_out = self._encode_region(region, carry, max_overhead, params, parallel_macs)
+            for val, overhead in entries:
+                if spad_position >= total_words * parallel_macs:
+                    break
+                spad_storage[spad_position // parallel_macs][spad_position % parallel_macs] = [val, overhead]
+                spad_position += 1
+            carry = carry_out
+            # A region that does not fill its last word is padded (only possible without sparsity
+            # or with forced entries); with PARALLEL_MACS > 1 _encode_region avoids this.
+            spad_position += spad_position % parallel_macs
         return spad_storage
+
+    @staticmethod
+    def _encode_region(region, carry, max_overhead, params, parallel_macs, forced_extra=()):
+        """Sparse entries [value, overhead] of one region and the zeros carried into the next one.
+
+        A zero weight is skipped and counted in the overhead of the next entry, also across the end of
+        the region (carry). data_pipeline_wght.v finds the regions from the sum of these positions, steps
+        over at most one region end per entry and stores the overhead relative to the region start; a
+        stored word of 0 is overwritten by the next one, and an incoming word of 0 is dropped. So a zero
+        is sent as an explicit zero weight (overhead >= 1) if the overhead field is full or if it is the
+        last weight of the region: only a single zero is carried into the next region.
+
+        With PARALLEL_MACS > 1 the hardware advances the position by PARALLEL_MACS per word and rewrites
+        only the overhead of lane 0, so a region must end on a word boundary: if the number of entries
+        is no multiple of PARALLEL_MACS, skipped zeros are sent as explicit zeros instead (a padding
+        sub-word would count as a position and shift the region end).
+        """
+        sparse = bool(params.SPARSITY_EN)
+
+        def encode(force):
+            entries, counter = [], carry
+            for i, (val, forced) in enumerate(region):
+                last = i == len(region) - 1
+                if forced:
+                    entries.append([0, 0])  # outside the weight array: sent as 0, the count goes on
+                elif (sparse and i not in force and val == 0 and counter < max_overhead
+                        and not (last and counter > 0)):
+                    counter += 1
+                else:
+                    entries.append([val, counter])
+                    counter = 0
+            return entries, counter
+
+        force = set(forced_extra)
+        entries, counter = encode(force)
+        while sparse and parallel_macs > 1 and len(entries) % parallel_macs:
+            # Skipped zeros of this region, best one after another skipped zero (overhead >= 1), not position 0.
+            skipped = [i for i, (val, forced) in enumerate(region) if val == 0 and not forced and i not in force]
+            candidates = [i for i in skipped if i > 0 and (i - 1) in skipped] or [i for i in skipped if i > 0] or skipped
+            # only zeros that encode() really skipped can change the count
+            sent_before = len(entries)
+            for i in reversed(candidates):
+                trial, trial_counter = encode(force | {i})
+                if len(trial) != sent_before:
+                    force.add(i)
+                    entries, counter = trial, trial_counter
+                    break
+            else:
+                break
+        return entries, counter
 
     def write_wght_addr_storage(self, cl_x, cl_y, router, data_spad):
         """Generate address SPAD pointers for Conv2D weight data access."""

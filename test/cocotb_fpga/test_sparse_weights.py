@@ -36,10 +36,12 @@ CASES = [
                                                  INPUT_CHANNELS=8, NUM_FILTERS=64, OPENEYE_WGHT_ZERO_FRACTION=0.7)),
     ("2x4", CONV | _seeded(1) | dict(CLUSTER_ROWS=4, CLUSTER_COLUMNS=2, INPUT_SIZE_X=8, INPUT_SIZE_Y=8,
                                       INPUT_CHANNELS=8, NUM_FILTERS=16, OPENEYE_WGHT_ZERO_FRACTION=0.7)),
-    # Two weights per word: regions may end in the middle of a word (open, 2026-12-22)
-    pytest.param(("parallel_macs2", CONV | SMALL | _seeded(1) | dict(PARALLEL_MACS=2, INPUT_CHANNELS=8,
-                                                                    OPENEYE_WGHT_ZERO_FRACTION=0.7)),
-                 marks=pytest.mark.xfail(reason="PARALLEL_MACS=2 with random zero weights", strict=True)),
+    # Two weights per word: every region is sent as a whole number of words (explicit zeros, 2026-12-24)
+    ("parallel_macs2", CONV | SMALL | _seeded(1) | dict(PARALLEL_MACS=2, INPUT_CHANNELS=8,
+                                                       OPENEYE_WGHT_ZERO_FRACTION=0.7)),
+    ("parallel_macs2_2x2", CONV | _seeded(2) | dict(PARALLEL_MACS=2, CLUSTER_ROWS=2, CLUSTER_COLUMNS=2,
+                                                     INPUT_SIZE_X=8, INPUT_SIZE_Y=8, INPUT_CHANNELS=8,
+                                                     NUM_FILTERS=32, OPENEYE_WGHT_ZERO_FRACTION=0.7)),
 ]
 
 
