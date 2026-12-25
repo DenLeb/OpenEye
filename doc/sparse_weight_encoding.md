@@ -144,3 +144,16 @@ with 5 to 95 % random zero weights (fixed seeds), a zero input channel (rows wit
 32 and 64 filters, 2x2 and 2x4 clusters. The remaining mismatches seen before were the two stream faults
 above (stream length, explicit zeros), not the PE. `test/cocotb_PE` replays given weights with
 `PE_TB_ARRAYS` (`.npz` with `wghts`, optionally `iacts`).
+
+## Depthwise layers (2026-12-25)
+
+The sparse FSM of `PE.v` has no depthwise mode (`dw_mode` is only used by the dense FSM). In sparse mode
+`DwWghtStreamMapper` therefore encodes a depthwise layer as a conv with `used_channels` filters whose
+weights form a diagonal: activation `(kernel row, channel c)` gets a region of `used_channels` weights,
+only position `c` holds the depthwise weight, and the PE accumulates it at psum address `c`, the
+address the dense depthwise path uses as well. The regions are encoded with `_encode_region` like
+conv weights, so a region needs at most two entries (the weight and an explicit closing zero);
+`wght_words_per_PE` reserves `2 * used_wght_per_PE / PARALLEL_MACS` words. No RTL change.
+Verified with `LAYER=Depthwise_Stack` (4 to 32 filters, 0 to 90 % zero weights, ReLU, stride 1 and 2,
+1x1 to 2x4 clusters, `PARALLEL_MACS` 1 and 2, isolated and chained) and the small MobileNet
+(`MOBILENET_INPUT_SIZE=64 MOBILENET_ALPHA=0.25`, 1x1 and 2x2, PM1/PM2).

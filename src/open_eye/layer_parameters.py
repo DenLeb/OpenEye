@@ -1300,8 +1300,14 @@ class LayerParameters:
 
         A word holds PARALLEL_MACS weights. Depthwise uses one weight per word (lane 0, the other
         lanes are 0), because every activation has its own weight and only MAC 0 computes.
+        Sparse depthwise runs as a conv with diagonal weights (one region of used_channels weights per
+        activation, see DwWghtStreamMapper); a region needs at most 2 entries (the weight and an explicit
+        closing zero), rounded up to whole words.
         """
         if "depthwise" in self.layer_name:
+            if params.SPARSITY_EN:
+                pm = int(params.PARALLEL_MACS)
+                return int(self.used_wght_per_PE) * math.ceil(2 / pm)
             return int(self.used_wght_per_PE)
         return math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
 

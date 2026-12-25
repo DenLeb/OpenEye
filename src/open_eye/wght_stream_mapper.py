@@ -1019,20 +1019,40 @@ class DwWghtStreamMapper(WghtStreamMapper):
         kernel_col = int((cl_y % layer_params.used_Y_cluster) * params.PEs_Y + (router % layer_params.kernel_size[0]))
 
         channels, kernel_rows, kernel_cols = dram.shape
-        overhead_counter = 0
-        position = 0
+
+        def weight(kernel_row, channel):
+            if channel < channels and kernel_row < kernel_rows and kernel_col < kernel_cols:
+                return int(dram[channel, kernel_row, kernel_col])
+            return 0
+
+        if params.SPARSITY_EN:
+            # The sparse FSM of the PE has no depthwise mode: it computes the layer as a conv with
+            # used_channels filters whose weights form a diagonal (activation of channel c, filter c).
+            # One region per activation, used_channels entries, encoded like the conv weights.
+            max_overhead = 2 ** (int(params.WGHT_WOH_Bitwidth) - int(params.WGHT_Bitwidth)) - 1
+            position = 0
+            carry = 0
+            for word in range(int(layer_params.used_wght_per_PE)):
+                kernel_row, offset = divmod(word, used_channels)
+                val = weight(kernel_row, first_channel + offset)
+                region = [(val if m == offset else 0, False) for m in range(used_channels)]
+                entries, carry = ConvWghtStreamMapper._encode_region(
+                    region, carry, max_overhead, params, parallel_macs
+                )
+                for entry in entries:
+                    if position >= words * parallel_macs:
+                        raise ValueError(
+                            f"Layer '{layer_params.layer_name}': the sparse depthwise weights of a PE need more "
+                            f"than {words} words."
+                        )
+                    spad_storage[position // parallel_macs][position % parallel_macs] = list(entry)
+                    position += 1
+                position += position % parallel_macs
+            return spad_storage
+
         for word in range(words):
             kernel_row, offset = divmod(word, used_channels)
-            channel = first_channel + offset
-            val = 0
-            if channel < channels and kernel_row < kernel_rows and kernel_col < kernel_cols:
-                val = int(dram[channel, kernel_row, kernel_col])
-            if val == 0 and params.SPARSITY_EN:
-                overhead_counter += 1
-                continue
-            spad_storage[position][0] = [val, overhead_counter]
-            position += 1
-            overhead_counter = 0
+            spad_storage[word][0] = [weight(kernel_row, first_channel + offset), 0]
         return spad_storage
 
     def write_wght_addr_storage(self, cl_x, cl_y, router, data_spad):
