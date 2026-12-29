@@ -358,13 +358,8 @@ def quantized_output_words(oep, layer_params, quantized_results):
     return ["".join(reversed(cells[i : i + per_word])) for i in range(0, len(cells), per_word)]
 
 
-async def compare_quantized_output(dut, oep, layer_params, quantized_results):
-    """Receive the quantized layer output until last_data_o and compare every word.
-
-    OPENEYE_READY_PERCENT (default 100) is the probability that the host takes a word in a
-    cycle. A word that is not taken must stay unchanged. layer_params may be a tile, which sends
-    only its filters and rows. Returns (all words match, received words).
-    """
+def transmission_results(layer_params, quantized_results):
+    """The quantized results that one transmission sends: a tile sends only its filters and rows."""
     results = np.asarray(
         [quantized_results[f] for f in range(len(quantized_results))]
         if isinstance(quantized_results, dict) else quantized_results
@@ -375,6 +370,17 @@ async def compare_quantized_output(dut, oep, layer_params, quantized_results):
         if layer_params.tile:
             first, count = (rows // (2 if layer_params.max_pooling else 1) for rows in layer_params.tile)
             results = results[:, :, first : first + count]
+    return results
+
+
+async def compare_quantized_output(dut, oep, layer_params, quantized_results):
+    """Receive the quantized layer output until last_data_o and compare every word.
+
+    OPENEYE_READY_PERCENT (default 100) is the probability that the host takes a word in a
+    cycle. A word that is not taken must stay unchanged. layer_params may be a tile, which sends
+    only its filters and rows. Returns (all words match, received words).
+    """
+    results = transmission_results(layer_params, quantized_results)
     quantized_results = results
     expected = quantized_output_words(oep, layer_params, quantized_results)
     ready_percent = int(os.environ.get("OPENEYE_READY_PERCENT") or 100)
