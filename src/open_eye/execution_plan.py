@@ -401,6 +401,7 @@ def find_shared_iacts(order, rel_layers):
     # (first time, last time, writing layer, reading layers); layer n reads at 2n and writes at 2n + 1.
     # A layer with a residual add reads the skip activations until it has written its results.
     residual = rel_layers.get("Residual", {})
+    host_skip = rel_layers.get("Host_Skip", set())
     step = {name: 2 * n for n, name in enumerate(order)}
     stored = []
     for name in order:
@@ -410,8 +411,14 @@ def find_shared_iacts(order, rel_layers):
                 last = max(step[t] + int(residual.get(t) == name) for t in targets)
                 stored.append((step[name] + 1, last, name, targets))
         elif on_hardware(name) or "input" in name:
-            # Skip activations that the host adds never come back to the chip.
-            stored += [(step[t], step[t], None, [t]) for t in targets if residual.get(t) != name]
+            # Activations from the host are stored while their layer reads them. If they are also the
+            # skip activations of a residual add on the chip (Host_Skip), until that layer has written
+            # its results. Skip activations that the host adds never come back to the chip.
+            mains = [t for t in targets if residual.get(t) == name]
+            for t in targets:
+                if residual.get(t) != name:
+                    last = max([step[t]] + [step[m] + 1 for m in mains if name in host_skip])
+                    stored.append((step[t], last, None, [t]))
 
     shared_inputs, shared_outputs = set(), set()
     for i, (first, last, writer, targets) in enumerate(stored):
@@ -439,6 +446,7 @@ def build_layer_parameters(model, params, rel_layers):
             logger.info("Residual add of '%s' and '%s' on the host (RESIDUAL_ENABLED=%d, BRANCHES=%d).",
                         main, skip, params.RESIDUAL_ENABLED, params.BRANCHES)
             host_output |= {main, skip}
+    host_skip = rel_layers["Host_Skip"] = set()
     while True:
         rel_layers["Shared_Iacts"] = find_shared_iacts([layer.name for layer in model], rel_layers)
         if params.BRANCHES == 1 and rel_layers["Shared_Iacts"][1]:
@@ -452,10 +460,20 @@ def build_layer_parameters(model, params, rel_layers):
         for name, lpar in layer_parameters.items():
             if lpar.needs_host_input:
                 new.update(rel_layers["Previous_Layer"][name])
+        old_host_skip = set(host_skip)
         for main, skip in residual.items():
             pair = {main, skip}
             if pair <= host_output:
                 continue
+            if main not in new | host_output and skip in new | host_output and _host_skip_usable(
+                layer_parameters, rel_layers, main, skip, new | host_output
+            ):
+                if skip not in host_skip:
+                    logger.info("Residual add of '%s' and '%s' on the chip: the activations that the host sends for '%s' "
+                                "stay in the iact buffer as skip activations.", main, skip, data_successors(rel_layers, skip)[0])
+                host_skip.add(skip)
+                continue
+            host_skip.discard(skip)
             if pair & (new | host_output):
                 logger.info("Residual add of '%s' and '%s' on the host: one of them sends its results there.", main, skip)
                 new |= pair
@@ -464,8 +482,8 @@ def build_layer_parameters(model, params, rel_layers):
                             main, skip, layer_parameters[main].choose_iact_storage_input)
                 new |= pair
         new -= host_output
-        if not new:
-            _set_residual_registers(layer_parameters, residual, host_output)
+        if not new and host_skip == old_host_skip:
+            _set_residual_registers(layer_parameters, residual, host_output, rel_layers)
             return layer_parameters
         for name in sorted(new):
             consumers = data_successors(rel_layers, name)
@@ -482,14 +500,40 @@ def build_layer_parameters(model, params, rel_layers):
         host_output |= new
 
 
-def _set_residual_registers(layer_parameters, residual, host_output):
+def _host_skip_usable(layer_parameters, rel_layers, main, skip, to_host):
+    """Whether the skip activations of a residual add can be the activations that the host sends to the chip.
+
+    If the skip layer sends its results to the host, the host sends them back as the input of the one
+    layer that computes with them (reader). If that input lies in the iact buffer as a whole (no tiles
+    along the rows), it can stay there until main has added it, so the add stays on the chip.
+    """
+    readers = data_successors(rel_layers, skip)
+    if len(readers) != 1 or readers[0] == main or readers[0] in to_host:
+        return False
+    reader = layer_parameters[readers[0]]
+    if "conv" not in reader.layer_name or "depthwise" in reader.layer_name or rel_layers["Previous_Layer"][reader.layer_name] != [skip]:
+        return False
+    if reader.needs_host_input or reader.fully_connected:
+        return False
+    return not any(getattr(tile, "tile", None) and tile.tile[1] < reader.psum_size_y for tile in reader.tiles)
+
+
+def residual_skip_part(layer_parameters, rel_layers, main):
+    """Part of the iact buffer that holds the skip activations of main's residual add."""
+    skip = rel_layers["Residual"][main]
+    if skip in rel_layers.get("Host_Skip", ()):  # the input of the layer that reads skip's results, sent by the host
+        return int(layer_parameters[data_successors(rel_layers, skip)[0]].choose_iact_storage_input)
+    return int(layer_parameters[skip].choose_iact_storage_output)
+
+
+def _set_residual_registers(layer_parameters, residual, host_output, rel_layers):
     """Registers of the layers that do a residual add on the chip, also in all their tiles."""
     for main, skip in residual.items():
         if main in host_output:
             continue
         for lpar in [layer_parameters[main], *layer_parameters[main].tiles]:
             lpar.residual_add = 1
-            lpar.residual_buffer = int(layer_parameters[skip].choose_iact_storage_output)
+            lpar.residual_buffer = residual_skip_part(layer_parameters, rel_layers, main)
 
 
 def load_benchmark_model(
@@ -826,8 +870,10 @@ def precompute_model_artifacts(
                         )]
                         if not lpar.output_to_host:
                             target_slots.append((output_layer, -1))
-                            if packed_words is not None:
-                                pending_residual_preload.setdefault(output_layer, {})[out_branch] = packed_words
+                        if layer_parameters[output_layer].residual_add and packed_words is not None:
+                            # With Host_Skip the host sent them as the input of another layer (residual_buffer).
+                            part = int(layer_parameters[output_layer].residual_buffer)
+                            pending_residual_preload.setdefault(output_layer, {})[part] = packed_words
                         continue
                     target_slot = edge_to_slot[(layer_name, output_layer)]
                     target_slots.append((output_layer, target_slot))

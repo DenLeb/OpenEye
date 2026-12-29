@@ -198,8 +198,10 @@ async def _execute_single_artifact(
                 for name in ("iact", "wght", "psum"):
                     if name not in sent or len(stream[pdict[name]]):
                         sent[name] = stream[pdict[name]]
+                # GET_IACT writes into the input part of the iact buffer.
+                in_part = part.choose_iact_storage_input
                 assert rtl_test_utils.compare_iact_stream_storage(
-                    dut, sent["iact"], openeye_parameter
+                    dut, sent["iact"], openeye_parameter, 0 if isinstance(in_part, list) else int(in_part)
                 ), f"iact stream not stored correctly in BUFFER_A (layer {layer_name})"
                 result_groups = ()
                 if is_tiled and layer_repetition > 0 and part.output_filters is None:

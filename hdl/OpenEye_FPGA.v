@@ -1524,6 +1524,7 @@ end
         // -------------------------------------------------------------------
         GET_IACT: begin
           status_reg_enable_reg <= 0;
+          choose_iact_buffer    <= choose_iact_buffer_input;  // host iacts go to the input part
           ready_dma_r           <= 1;
           for (a = 0; a < IACT_RAM_CELLS; a=a+1) begin
             iact_buffer_en_w[a] <= 0;
