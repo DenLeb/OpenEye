@@ -62,8 +62,12 @@ async def _execute_single_artifact(
     isolated_trial: bool,
     demo_dir: str = "demo",
     host_results: dict | None = None,
+    segment_preloads: list | None = None,
 ):
-    """Execute and verify a single LayerArtifact on the DUT."""
+    """Execute and verify a single LayerArtifact on the DUT.
+
+    segment_preloads: (words, branch) of later layers of a segment, preloaded with this isolated trial.
+    """
     lpar = art.lpar
     layer_name = art.layer_name
     layer_number = art.layer_number
@@ -94,6 +98,8 @@ async def _execute_single_artifact(
         if art.residual_iact_words:
             # Skip activations of the residual add, written by an earlier layer.
             rtl_test_utils.preload_iact_storage(dut, art.residual_iact_words, openeye_parameter)
+        for words, branch in segment_preloads or []:
+            rtl_test_utils.preload_iact_storage(dut, words, openeye_parameter, branch_idx=branch)
 
     streams = art.streams
     packets = []  # DMA words of every transmission if the results go to the host
@@ -376,6 +382,11 @@ async def run_rtl_simulation(dut, plan: exec_plan.ModelExecutionPlan, layer_es, 
     isolated_trials = bool(gtu.load_env_to_variable("ISOLATED_LAYER_TRIALS", 0))
     target_idx_raw = os.environ.get("TARGET_LAYER_IDX", "").strip()
     target_idx = int(target_idx_raw) if target_idx_raw != "" else None
+    # TARGET_LAYER_LAST: run the layers TARGET_LAYER_IDX..TARGET_LAYER_LAST as a chain. The first one
+    # starts like an isolated trial (reset, preloaded iacts), the others follow without reset, so
+    # overlapping segments cover every hand-over of a net without simulating it in one piece.
+    last_idx_raw = os.environ.get("TARGET_LAYER_LAST", "").strip()
+    last_idx = int(last_idx_raw) if (last_idx_raw != "" and target_idx is not None) else target_idx
 
     clk = Clock(dut.clk_i, ptp.clk_cycle, unit=ptp.clk_cycle_unit)
     cocotb.start_soon(clk.start())
@@ -390,11 +401,22 @@ async def run_rtl_simulation(dut, plan: exec_plan.ModelExecutionPlan, layer_es, 
     helpers.start_debug_monitors(ptp, dut, openeye_parameter)
 
     host_results = {}  # results that came back through the host, needed by the next layer
+    segment = target_idx is not None and last_idx != target_idx
+    segment_preloads = _segment_preloads(plan, rel_layers, target_idx, last_idx) if segment else []
     for art in plan.artifacts:
-        if target_idx is not None and art.layer_number != target_idx:
+        if target_idx is not None and not target_idx <= art.layer_number <= last_idx:
             continue
 
-        current_les = les.LayerExecutionState() if isolated_trials else layer_es
+        # In a segment only its first layer is an isolated trial; the others continue the chain.
+        isolated = isolated_trials and not (segment and art.layer_number != target_idx)
+        if segment and not isolated:
+            logger.info("=== Segment: layer %d (%s) follows without reset ===", art.layer_number, art.layer_name)
+        if isolated:
+            current_les = les.LayerExecutionState()
+            if segment:
+                layer_es = current_les  # the rest of the segment continues from this state
+        else:
+            current_les = layer_es
         await _execute_single_artifact(
             dut=dut,
             art=art,
@@ -403,12 +425,41 @@ async def run_rtl_simulation(dut, plan: exec_plan.ModelExecutionPlan, layer_es, 
             rel_layers=rel_layers,
             layer_es=current_les,
             ptp=ptp,
-            isolated_trial=isolated_trials,
+            isolated_trial=isolated,
             demo_dir=plan.demo_dir,
             host_results=host_results,
+            segment_preloads=segment_preloads if isolated and art.layer_number == target_idx else None,
         )
 
     assert dut.rst_ni.value == 1, "rst_ni is not 1!"
+
+
+def _segment_preloads(plan, rel_layers, first, last):
+    """Iacts that later layers of a segment read from the chip but that layers before it wrote.
+
+    The first layer of a segment is preloaded like an isolated trial. A later one usually reads the
+    results of a layer inside the segment, but e.g. a shortcut conv reads the input of its block, which
+    a layer before the segment left in another part of the iact buffer. Inputs that the host sends and
+    results of layers inside the segment are not preloaded, so the chain still has to write those.
+    """
+    number = {art.layer_name: art.layer_number for art in plan.artifacts}
+    before = lambda names: bool(names) and all(number.get(n, -1) < first for n in names)
+    pdict = strdic.stream_parallel_dict
+    preloads = []
+    for art in plan.artifacts:
+        if not first < art.layer_number <= last or not art.lpar.use_layer_on_hw:
+            continue
+        sends_iacts = bool(art.streams) and len(art.streams[0][pdict["iact"]]) > 0
+        previous = rel_layers["Previous_Layer"].get(art.layer_name, [])
+        if art.preloaded_iact_words and not sends_iacts and before(previous):
+            words = art.preloaded_iact_words
+            preloads.append((words, art.iact_input_branch))
+            logger.info("Segment: iacts of '%s' (from %s) are preloaded.", art.layer_name, previous)
+        skip = rel_layers.get("Residual", {}).get(art.layer_name)
+        if art.residual_iact_words and before([skip]):
+            preloads.append((art.residual_iact_words, 0))
+            logger.info("Segment: skip activations of '%s' (from '%s') are preloaded.", art.layer_name, skip)
+    return preloads
 
 
 async def execute_model(

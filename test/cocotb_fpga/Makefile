@@ -144,6 +144,9 @@ export USE_SPARSE_WEIGHTS=0
 export ONLY_FILES=0
 export ISOLATED_LAYER_TRIALS=1
 export TARGET_LAYER_IDX=
+# run_segments: layers per segment; neighbouring segments share one layer (2 = all pairs)
+export TARGET_LAYER_LAST=
+SEGMENT_LENGTH ?= 2
 
 # ==============================================================================
 # Hardware Architecture Parameters
@@ -255,7 +258,43 @@ run_isolated: compile_only gen_files
 		cat $(ROOT_DIR)/runs/$$dir_name/sim.log; \
 	done; \
 	exit $$fail
-    
+
+# Overlapping chained segments (TARGET_LAYER_IDX..TARGET_LAYER_LAST) in parallel: every hand-over of
+# the net runs without reset in one segment, without simulating the whole net in one piece.
+# Results in runs_segments/<first>__<last>/sim.log.
+run_segments: compile_only gen_files
+	@set -- $$(cat $(ROOT_DIR)/demo/hw_layer_entries.txt); n=$$#; entries="$$*"; \
+	pids=""; names=""; i=1; \
+	while :; do \
+		last=$$((i + $(SEGMENT_LENGTH) - 1)); [ $$last -gt $$n ] && last=$$n; \
+		first_e=$$(echo $$entries | cut -d' ' -f$$i); last_e=$$(echo $$entries | cut -d' ' -f$$last); \
+		dir_name="$${first_e#*:}__$${last_e#*:}"; \
+		echo "=== Launching segment $${first_e%%:*}..$${last_e%%:*} ($$dir_name) ==="; \
+		mkdir -p $(ROOT_DIR)/runs_segments/$$dir_name; \
+		(cd $(ROOT_DIR)/runs_segments/$$dir_name && \
+			make -f $(shell cocotb-config --makefiles)/Makefile.sim \
+				WAVES=$(SUB_WAVES) \
+				PLAN_PATH=$(ROOT_DIR)/demo/plan.pkl \
+				ISOLATED_LAYER_TRIALS=1 \
+				TARGET_LAYER_IDX=$${first_e%%:*} \
+				TARGET_LAYER_LAST=$${last_e%%:*} \
+				SIM_BUILD=$(SIM_BUILD_DIR) \
+				VERILOG_SOURCES="" > sim.log 2>&1) & \
+		pids="$$pids $$!"; names="$$names $$dir_name"; \
+		[ $$last -ge $$n ] && break; i=$$last; \
+	done; \
+	echo "=== Waiting for all simulations to finish... ==="; \
+	fail=0; set -- $$names; \
+	for pid in $$pids; do \
+		dir_name=$$1; shift; \
+		if wait $$pid && grep -q "FAIL=0" $(ROOT_DIR)/runs_segments/$$dir_name/sim.log; then \
+			echo "[PASS] $$dir_name"; \
+		else \
+			echo "[FAIL] $$dir_name (see runs_segments/$$dir_name/sim.log)"; fail=1; \
+		fi; \
+	done; \
+	exit $$fail
+
 sim:
 	@make -f $(shell cocotb-config --makefiles)/Makefile.sim SIM_BUILD=$(SIM_BUILD_DIR) sim
 
