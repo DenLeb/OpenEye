@@ -399,6 +399,11 @@ class WghtStreamMapper(object):
             # === SERIAL MODE: Time-multiplex across clusters ===
             # Sparse streams drop zero words, so the PEs may have different lengths: take the longest one
             num_words = max(len(pe_words) for stream_x in stream for stream_xy in stream_x for pe_words in stream_xy)
+            # The hardware still sends used_wght_per_PE words of the buffer to every PE: fill up with zero
+            # words (dropped by the PE), else the PEs take the rest of the previous layer's weights as weights.
+            data_per_trans = math.floor(int(params.WGHT_Trans_Bitwidth) / int(params.WGHT_WOH_Bitwidth))
+            read_words = min(math.floor(params.Wghts_per_PE / data_per_trans), self.layer_params.wght_words_per_PE(params))
+            num_words = max(num_words, int(read_words))
             num_glb_wght = params.NUM_GLB_WGHT
             flat_stream = []
             for word in range(num_words):
