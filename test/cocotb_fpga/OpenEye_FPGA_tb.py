@@ -156,6 +156,11 @@ async def _execute_single_artifact(
             # A mismatch raises inside the check task, which fails the test right away.
             check_operands = pe_operand_check_enabled() and openeye_parameter.SPARSITY_EN == 0
             check_psums = pe_psum_check_enabled()
+            input_part = getattr(part, "input_part", None)
+            if input_part and (check_operands or check_psums):
+                # The PE references cover all inputs of a filter set; an input part has only some of them.
+                logger.warning("PE psum check: input part %d of %d of %s, skipping.", input_part[0] + 1, input_part[1], layer_name)
+                check_operands = check_psums = False
             pe_reference = None
             if check_operands or check_psums:
                 pe_reference = rtl_test_utils.build_pe_psum_reference(
@@ -209,6 +214,8 @@ async def _execute_single_artifact(
                 assert rtl_test_utils.compare_wght_stream_storage(
                     dut, sent["wght"], openeye_parameter
                 ), f"wght stream not stored correctly in wght_buffer (layer {layer_name})"
+                if getattr(part, "input_part", None) and part.skipPsum:
+                    result_groups = None  # the psum buffer holds the partial sums of the earlier input parts
                 if result_groups is None:
                     logger.warning("Psum check after tile %d: no PE reference, skipping.", layer_repetition + 1)
                 else:
@@ -228,7 +235,7 @@ async def _execute_single_artifact(
                 packets.append(words)
                 if fc_write_check is not None:
                     await fc_write_check
-            elif art.is_output_layer:
+            elif art.is_output_layer and not part.store_in_psum:
                 await cocotb.start_soon(rtl_test_utils.await_enable_signal(ptp, dut))
                 if fc_write_check is not None:
                     assert fc_write_check.done(), "FC activation RAM writes incomplete"

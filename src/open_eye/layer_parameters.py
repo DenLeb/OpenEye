@@ -1494,6 +1494,8 @@ class LayerParameters:
             self.needs_host_output = True
             return
 
+        if self.fully_connected and self._split_dense_inputs(params, total_sets, row_words, to_host):
+            return
         row_shapes = self._split_rows(params, to_host=to_host) if make_row_tile else None
         parts = self._split_filter_sets(params, total_sets)
         if to_host:
@@ -1584,6 +1586,112 @@ class LayerParameters:
                 tile.choose_iact_storage_output = tile.choose_iact_storage_input
             self.tiles.append(tile)
         self.needed_total_transmissions = len(self.tiles)
+
+    def _split_dense_inputs(self, params, total_sets, row_words, to_host):
+        """Split a dense layer along its inputs if one filter set with all inputs does not fit the weight buffer.
+
+        The hardware sums a filter set over its weight loads (diff_iact_layer, each load covers
+        inputs_per_load inputs) in the psum buffer. A part is a group of filter sets with a range of
+        loads: the first part of a group loads the biases, the others skip them (skipPsum) and add
+        to the partial sums in the psum buffer, which stay there (store_in_psum) until the last part
+        of the group (to the host) or of the layer (to the next layer) reads them out. Every part
+        brings its own inputs, so they come from the host (needs_host_input).
+
+        Returns True if the layer is split (self.tiles) or must take its inputs from the host first.
+        """
+        capacity = 1 << params.BUFFER_WIDTH_WGHT
+        words_per_load = self.wght_words_per_PE(params)
+        loads = int(self.diff_iact_layer)
+        if loads * words_per_load <= capacity:
+            return False
+        if self.skipIact:
+            # Every part needs its own range of inputs in the iact buffer: the host sends them.
+            self.needs_host_input = True
+            return True
+        if words_per_load > capacity:
+            raise ValueError(
+                f"Layer '{self.layer_name}': one weight load needs {words_per_load} words, but only {capacity} fit "
+                "into the weight buffer. Increase BUFFER_WIDTH_WGHT."
+            )
+        chunks = math.ceil(loads / (capacity // words_per_load))
+        chunk_loads = math.ceil(loads / chunks)
+        sets = max(1, capacity // (chunk_loads * words_per_load))
+        if to_host:
+            # The psum buffer holds the partial sums of one group of filter sets.
+            sets = min(sets, (1 << params.BUFFER_WIDTH_PSUM) // row_words)
+            if sets == 0:
+                raise ValueError(f"Layer '{self.layer_name}': one filter set does not fit into the psum buffer.")
+        sets = min(sets, total_sets)
+        groups = [(first, min(sets, total_sets - first)) for first in range(0, total_sets, sets)]
+        inputs_per_load = int(params.NUM_GLB_WGHT * self.used_iact_per_PE * params.Clusters_Y)
+        logger.info(
+            "Layer '%s' has %d weight words per filter set, but only %d fit into the weight buffer: "
+            "split into %d input parts of %d loads (%d inputs) and %d groups of filter sets, %d transmissions",
+            self.layer_name, loads * words_per_load, capacity, chunks, chunk_loads, chunk_loads * inputs_per_load,
+            len(groups), chunks * len(groups),
+        )
+        self.tiles = []
+        count = chunks * len(groups)
+        for g, (first_set, group_sets) in enumerate(groups):
+            for c in range(chunks):
+                index = g * chunks + c
+                first_load = c * chunk_loads
+                tile = self._dense_input_part(params, first_load, min(chunk_loads, loads - first_load), inputs_per_load)
+                tile.filter_sets = (first_set, group_sets)
+                tile.input_part = (c, chunks)
+                tile.needed_refreshes_mx = [[r * group_sets // total_sets for r in tile.needed_refreshes_mx[0]]]
+                tile.skipIact = 0
+                tile.skipWght = 0
+                last_of_group = c == chunks - 1
+                if to_host:
+                    tile._set_tile_readout(params, total_sets)
+                    tile.skipPsum = int(c > 0)
+                    tile.store_in_psum = int(not last_of_group)
+                    if not last_of_group:
+                        tile.send_values_out = 0
+                        tile.quantize_output = 0
+                else:
+                    for name in (
+                        "psum_buffer_rows", "trans_cycles_psum", "fsm_psum_limit", "output_cycles",
+                        "psum_output_words", "quant_filter_cycles", "psum_pagu_limit", "psum_pagu_addr_inc",
+                        "psum_pagu_cluster_inc",
+                    ):
+                        setattr(tile, name, getattr(self, name))
+                    tile.psum_addr_start = first_set * self.used_psum_per_PE
+                    tile.skipPsum = int(index > 0)
+                    tile.store_in_psum = int(index < count - 1)
+                    if index < count - 1:
+                        tile.send_values_out = 0
+                if index < count - 1:
+                    tile.choose_iact_storage_output = tile.choose_iact_storage_input
+                self.tiles.append(tile)
+        self.needed_total_transmissions = len(self.tiles)
+        return True
+
+    def _dense_input_part(self, params, first_load, loads, inputs_per_load):
+        """Copy of a dense layer that computes the weight loads first_load..first_load+loads-1 of every filter set."""
+        part = copy.copy(self)
+        part.input_offset = first_load * inputs_per_load
+        part.iact_size_x = min(loads * inputs_per_load, int(self.iact_size_x) - part.input_offset)
+        part.diff_iact_layer = loads
+        part.needed_wght_transmissions = loads * self.needed_psum_transmissions
+        part.psum_storage_cycles = loads
+        part.iact_buffer_words_per_write = (
+            loads * math.ceil(self.used_iact_per_PE / self.cont_iact_channels_glb) * params.NUM_GLB_WGHT
+        )
+        part.iact_glb_writing_cycles = part.iact_size_x
+        part.iact_x_add_up = part.iact_size_x
+        refreshes = loads * self.needed_psum_transmissions
+        part.needed_refreshes_mx = [[refreshes, 0, refreshes]]
+        part.trans_cycles_iact = 0  # taken from the streams
+        part.trans_cycles_wght = 0
+        part._set_loops(
+            ("iact_read_limit", "iact_read_inc"),
+            (self.needed_Iact_writes * math.ceil(self.used_iact_per_PE / 2), 1),
+            (loads - 1, math.ceil(self.needed_Iact_writes * self.used_iact_per_PE / 2)),
+            (loads - 1, 0),
+        )
+        return part
 
     def _set_tile_readout(self, params, total_sets):
         """Bias loading and read-out of a tile that sends its own results to the host.

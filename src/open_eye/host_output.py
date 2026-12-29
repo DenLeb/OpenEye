@@ -45,8 +45,12 @@ def assemble_layer(packets, params, layer_params):
     """Join the packets of all transmissions, in the order of sending, into [filter][x][y] (dense: [filter])."""
     size_x, size_y = (1, 1) if layer_params.fully_connected else layer_params.result_size()
     result = np.zeros((int(layer_params.filters), int(size_x), int(size_y)), dtype=np.int64)
-    for index, words in enumerate(packets):
-        part = layer_params.for_transmission(index)
+    # Input parts of a dense layer (_split_dense_inputs) send nothing until the last one of their filter sets.
+    parts = [layer_params.for_transmission(i) for i in range(int(layer_params.needed_total_transmissions))]
+    parts = [p for p in parts if p.quantize_output]
+    if len(parts) != len(packets):
+        raise ValueError(f"{layer_params.layer_name}: {len(packets)} packets for {len(parts)} transmissions with results")
+    for part, words in zip(parts, packets):
         (first_filter, filters), (first_row, rows) = tile_region(layer_params, part)
         result[first_filter : first_filter + filters, :, first_row : first_row + rows] = unpack_packet(
             words, params, layer_params, part

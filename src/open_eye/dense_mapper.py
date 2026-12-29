@@ -56,9 +56,12 @@ class DenseMapper(LayerMapper):
     """
 
     def __init__(self, params, layer_params, layer_repetition, dram_layer_content, sparse_iacts, sparse_wghts):
-        input_mapper = DenseIactStreamMapper(
-            params, layer_params, layer_repetition, dram_layer_content[0][0], sparse_iacts
-        )
+        fmap = dram_layer_content[0][0]
+        offset = getattr(layer_params, "input_offset", 0)
+        if offset or getattr(layer_params, "input_part", None):
+            # An input part (_split_dense_inputs) sends only its inputs.
+            fmap = np.asarray(fmap).ravel()[offset : offset + int(layer_params.iact_size_x)]
+        input_mapper = DenseIactStreamMapper(params, layer_params, layer_repetition, fmap, sparse_iacts)
         weight_mapper = DenseWghtStreamMapper(
             params, layer_params, layer_repetition, dram_layer_content[1], sparse_wghts
         )

@@ -886,10 +886,12 @@ class DenseWghtStreamMapper(WghtStreamMapper):
             * params.Clusters_X
             * used_psum
         )
+        # input_offset: first input of an input part (_split_dense_inputs); the weights are indexed in the whole layer
         channel_base = int(
             math.floor((layer_repetition % layer_params.diff_iact_layer) * (num_glb_wght * params.Clusters_Y * used_iact))
             + (cl_y * num_glb_wght * used_iact)
             + router * iact_words_per_memory
+            + getattr(layer_params, "input_offset", 0)
         )
 
         channel_word_stride = iact_words_per_memory * num_glb_wght
