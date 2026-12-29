@@ -26,6 +26,8 @@ lint_off -rule SYNCASYNCNET -file "*RST_SYNC.v"
 // --- Interface parameters/ports kept for compatibility ---------------------
 // Top-level parameter that OpenEye_FPGA and the test Makefiles set.
 lint_off -rule UNUSEDPARAM -file "*OpenEye_Parallel.v" -match "*'WGHT_PER_PE'*"
+// Only used in the synthesis attribute ram_style, which Verilator does not evaluate.
+lint_off -rule UNUSEDPARAM -file "*RAM_SP_generic.v" -match "*'UltraRam'*"
 // Read by test/cocotb_PE_cluster/PE_cluster_tb.py through the DUT handle.
 lint_off -rule UNUSEDPARAM -file "*PE_cluster.v" -match "*'DATA_WGHT_OVERHEAD'*"
 // Port of delay_cluster that is not read inside the module.

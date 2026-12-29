@@ -70,6 +70,7 @@ module iact_stream_constructor #(
     parameter  CHANNELS_WIDTH      = 4,    // Channels per PE
     parameter  PE_POS_WIDTH        = 8,    // Positions in the window of a PE cluster and router cycles
     parameter  COMPUTE_CYCLE_WIDTH = 12,   // Cycles needed to send the iacts of one computation
+    parameter  ULTRA_RAM           = 0,    // 1: RAM in Xilinx UltraRAM (RAM_SP UltraRam)
     localparam ROW_OFFSET_WIDTH    = $clog2(CLUSTER_ROWS * PE_Y + 1),
     localparam EXT_WIDTH           = 32,   // Operands that are combined with integer parameters
     localparam FSM_STATE_WIDTH     = 2,
@@ -507,7 +508,8 @@ reg enable_write_to_storage;
       RAM_SP #(
           .DataWidth(BITS_PER_ROUTER),
           .AddrWidth(ADDRWIDTH),
-          .Pipelined(1)
+          .Pipelined(1),
+          .UltraRam(ULTRA_RAM)
       ) iact_buffer_SP (
           .clk_i   (clk_i),
           .rd_en_i (ram_rd_en),

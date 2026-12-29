@@ -319,6 +319,10 @@ class OpenEyeParameters(object):
         self.PSUM_DELAY_STAGES = int(os.getenv("PSUM_DELAY_STAGES") or 22)
         if self.PSUM_DELAY_STAGES < 1:
             raise ValueError(f"PSUM_DELAY_STAGES = {self.PSUM_DELAY_STAGES}: at least 1 needed")
+        # Buffers in Xilinx UltraRAM (synthesis only), one bit each: 1 weights, 2 psums, 4 iact constructors
+        self.URAM_BUFFERS = int(os.getenv("URAM_BUFFERS") or 0)
+        if not 0 <= self.URAM_BUFFERS <= 7:
+            raise ValueError(f"URAM_BUFFERS = {self.URAM_BUFFERS}: a bit mask from 0 to 7")
 
         # Psum rotation (the rows of a kernel package take turns in storing the results): 1 builds the
         # hardware for it, 0 leaves it out. Always 0 with one cluster row, where there is nothing to rotate.

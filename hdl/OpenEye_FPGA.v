@@ -84,6 +84,9 @@
 ///   RESIDUAL_MULT_WIDTH   - Width of the signed factors of the residual add
 ///   GLOBAL_POOLING        - 1: global average pooling behind the residual add (global_pooling_unit)
 ///   GAP_MULT_WIDTH        - Width of the unsigned factor of the global average pooling
+///   URAM_BUFFERS          - Buffers in Xilinx UltraRAM (ram_style "ultra"), one bit each: bit 0 weight
+///                           buffer, bit 1 psum buffers, bit 2 RAMs of the iact_stream_constructors;
+///                           0: the synthesis tool decides
 ///   WGHT_PER_PE           - Weight words per PE
 ///   IACT_MEM_ADDR_WORDS   - Number of activation memory words
 ///   PSUM_MEM_ADDR_WORDS  - Number of partial-sum memory words
@@ -164,6 +167,7 @@ module OpenEye_FPGA #(
       parameter RESIDUAL_MULT_WIDTH = 16, // Signed factors of the residual add
       parameter GLOBAL_POOLING = 1,       // 1: build the global average pooling behind the residual add
       parameter GAP_MULT_WIDTH = 16,      // Unsigned factor of the global average pooling
+      parameter URAM_BUFFERS = 0,         // UltraRAM: bit 0 weights, bit 1 psums, bit 2 iact constructors
       parameter IACT_ADDR_PER_PE = 9,
       parameter PSUM_PER_PE = 32,
   `else
@@ -2462,7 +2466,8 @@ end
             .STRIDE_WIDTH       (STRIDE_WIDTH),
             .CHANNELS_WIDTH     (CHANNELS_PER_PE_WIDTH),
             .PE_POS_WIDTH       (PE_POS_WIDTH),
-            .COMPUTE_CYCLE_WIDTH(COMPUTE_CYCLE_WIDTH)
+            .COMPUTE_CYCLE_WIDTH(COMPUTE_CYCLE_WIDTH),
+            .ULTRA_RAM          ((URAM_BUFFERS / 4) % 2)
         ) iact_stream_constructor (
             .clk_i                       (clk_i),
             .rst_ni                      (rst_n),
@@ -2616,7 +2621,8 @@ end
     RAM_SP #(
         .DataWidth(TRANS_BITWIDTH_WGHT * CLUSTERS * NUM_GLB_WGHT),
         .AddrWidth(BUFFER_WIDTH_WGHT),
-        .Pipelined(1)
+        .Pipelined(1),
+        .UltraRam(URAM_BUFFERS % 2)
     ) wght_buffer (
         .clk_i  (clk_i),
         .rd_en_i(wght_buffer_en_r & !wght_buffer_en_w),
@@ -2649,7 +2655,8 @@ end
           RAM_SP #(
               .DataWidth(PSUM_BUFFER_WIDTH),
               .AddrWidth(BUFFER_WIDTH_PSUM),
-              .Pipelined(1)
+              .Pipelined(1),
+              .UltraRam((URAM_BUFFERS / 2) % 2)
           ) psum_buffer (
               .clk_i  (clk_i),
               .rd_en_i(psum_buffer_en_r[i_gen*((NUM_GLB_PSUM+1)/2)+j_gen*CLUSTER_COLUMNS*((NUM_GLB_PSUM+1)/2)+g_gen] & !psum_buffer_en_w[i_gen*((NUM_GLB_PSUM+1)/2)+j_gen*CLUSTER_COLUMNS*((NUM_GLB_PSUM+1)/2)+g_gen] & !quant_stall),

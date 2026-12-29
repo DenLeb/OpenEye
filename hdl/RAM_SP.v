@@ -21,6 +21,7 @@
 ///    DataWidth      - Width of a word, a multiple of WriteMaskWidth
 ///    Pipelined      - 1: one more output register
 ///    WriteMaskWidth - Number of equal write lanes of a word; 1: wr_mask_i is ignored
+///    UltraRam       - 1: put the memory into Xilinx UltraRAM (ram_style "ultra"), see RAM_SP_generic
 ///
 /// Ports:
 ///    clk_i     - Clock
@@ -39,8 +40,8 @@ module RAM_SP
     parameter Pipelined = 0,
     // One mask bit per equal-sized subword. With the default value of 1,
     // writes remain unmasked and wr_mask_i may be left unconnected.
-    parameter WriteMaskWidth = 1
-    
+    parameter WriteMaskWidth = 1,
+    parameter UltraRam = 0
 ) (
     input   wire                        clk_i,
     // We deliberately leave out a reset here so that it is obvious 
@@ -89,7 +90,8 @@ module RAM_SP
             .AddrWidth          (AddrWidth),
             .DataWidth          (DataWidth),
             .Pipelined          (Pipelined),
-            .WriteMaskWidth     (WriteMaskWidth)
+            .WriteMaskWidth     (WriteMaskWidth),
+            .UltraRam           (UltraRam)
         ) impl (
             .clk                (clk),
             .cen                (cen),

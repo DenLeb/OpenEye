@@ -18,6 +18,9 @@
 ///    DataWidth      - Width of a word, a multiple of WriteMaskWidth
 ///    Pipelined      - 1: one more output register
 ///    WriteMaskWidth - Number of write lanes; 1: wm is ignored
+///    UltraRam       - 1: ram_style "ultra" (Xilinx UltraRAM, also for memories deeper than one
+///                     URAM, which synthesis would otherwise put into block RAM because the cascade
+///                     has no pipeline register); 0: the tool decides
 ///
 /// Ports:
 ///    clk   - Clock
@@ -33,7 +36,8 @@ module RAM_SP_generic #(
     parameter AddrWidth = 12,
     parameter DataWidth = 8,
     parameter Pipelined = 0,
-    parameter WriteMaskWidth = 1
+    parameter WriteMaskWidth = 1,
+    parameter UltraRam = 0
 ) (
     input  wire                 clk,
     input  wire                 cen,
@@ -46,7 +50,7 @@ module RAM_SP_generic #(
   localparam Depth = 2 ** AddrWidth;
   localparam MaskWordWidth = DataWidth / WriteMaskWidth;
 
-  reg [DataWidth-1:0] mem    [0:Depth-1];
+  (* ram_style = UltraRam ? "ultra" : "auto" *) reg [DataWidth-1:0] mem [0:Depth-1];
   reg [DataWidth-1:0] memout;
 
   generate
