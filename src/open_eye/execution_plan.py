@@ -6,6 +6,7 @@
 import argparse
 import copy
 import logging
+import math
 import os
 import pickle
 import re
@@ -723,6 +724,32 @@ def _apply_debug_dram_overrides(dram: DRAM.DRAMContents, model, layer_parameters
             logger.info("could not flatten layer-0 input (%s)", type(exc).__name__)
 
 
+def _calibrate_quantization(lpar, layer, calculated_results, target=64, percentile=99.9):
+    """OPENEYE_CALIBRATE_QUANT=1: choose the shift of a layer without own factors from its psums.
+
+    The default shift assumes activations over the whole INT8 range; with random weights deep nets
+    then shrink to all zeros after a few layers and test nothing. Like a calibration, this maps the
+    given percentile of the psums (positive ones behind a ReLU) to about `target`. All filters keep
+    factor 1 and get the same shift, also in every tile (unused entries stay [0, 0]).
+    """
+    if not int(os.environ.get("OPENEYE_CALIBRATE_QUANT", 0) or 0) or os.environ.get("OPENEYE_VARY_QUANT"):
+        return
+    if getattr(layer, "quantization_factor", None) is not None or not getattr(lpar, "quantize", None):
+        return
+    if isinstance(calculated_results, dict):
+        calculated_results = [calculated_results[f] for f in sorted(calculated_results)]
+    values = np.asarray(calculated_results, dtype=np.int64).ravel()
+    values = values[values > 0] if lpar.relu else np.abs(values)
+    if values.size == 0:
+        return
+    level = float(np.percentile(values, percentile))
+    shift = max(0, math.ceil(math.log2(level / target))) if level > target else 0
+    for params in [lpar] + list(getattr(lpar, "tiles", None) or []):
+        params.quantize = [[1, shift] if int(q[0]) != 0 else list(q) for q in params.quantize]
+    logger.info("Quantization of '%s' calibrated: shift %d (%.1f percentile of the psums: %d).",
+                lpar.layer_name, shift, percentile, int(level))
+
+
 def precompute_model_artifacts(
     model,
     rel_layers,
@@ -790,6 +817,8 @@ def precompute_model_artifacts(
         is_output_layer = len(next_layers) == 0
 
         calculated_results = tum.collect_results(lpar, dram, openeye_parameter.SERIAL)
+        if lpar.use_layer_on_hw:
+            _calibrate_quantization(lpar, layer, calculated_results)
 
         output_order = None
         streams = []
