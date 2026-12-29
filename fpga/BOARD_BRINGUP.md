@@ -44,6 +44,7 @@ Tools (Vivado/Vitis **2025.2**; 2024.2 cannot build the embedded target):
 | Vitis workspace | `/home/lebold/work/vitis_openeye` | section 8 |
 | Board run scripts | `/home/lebold/work/vitis_openeye/board/` | section 8 |
 | Board-like simulation | `test/cocotb_fpga/OpenEye_FPGA_board_tb.py` | section 3 |
+| Large test runs and results | `/storage_hdd/lebold/openeye/` (7.3 TB HDD, slower than `/home`) | simulation runs, build logs and board results for milestone 1 (section 10); not `/tmp` (root fs nearly full) |
 
 ## 3. RTL faults found on the boards (fixed in commit efeb469, IP 1.2)
 
@@ -349,6 +350,38 @@ cd /home/lebold/work/vitis_openeye
 - `fpga/sw/runtime/` (artifact runtime, `hal_xaxidma.c`, `main_baremetal.c`) is the repository's
   runtime; the board tests above used the simpler `openeye_test.c`.
 
+### Bench app for whole nets (`app_bench_<board>`, 2026-12-24)
+
+For nets whose streams do not fit into a C header (full-size VGG-16: hundreds of MB, hundreds of
+transfers, results to the host between layers):
+
+1. `PYTHONPATH=src:fpga/sw python fpga/sw/make_stream_blob.py -d <demo dir with plan.pkl> -o net.bin`
+   writes one blob (`fpga/sw/oe_blob.h`): every transmission of every layer is one transfer; those
+   with results for the host (quantized output: intermediate layers to the host, last layer) carry
+   their reference and a byte mask. Optional `lz4 -9 net.bin net.bin.lz4`.
+2. `vitis -s create_bench_app.py zcu104 kv260` builds `app_bench_<board>` from `fpga/sw/oe_bench.c`
+   (symlinked into `app_src/` with `oe_blob.h`, `oe_lz4.h`; shared `oe_power.h`, `oe_safety.h`).
+3. `OE_BLOB=net.bin OE_BLOB_ADDR=0x10000000 OE_POLL=1 APP=app_bench board/oe_run.sh <board>`
+   (compressed: `OE_BLOB=net.bin.lz4 OE_BLOB_ADDR=0x50000000`). xsdb writes the file to DDR after the
+   ELF and polls `oe_stage` in DDR (never PL addresses) until it is 4 or negative.
+
+The app unpacks an lz4 frame at 0x50000000 to 0x10000000, plays all transfers 5 times (`OE_RUNS`),
+receives the results of each transfer into its own place of the receive area (0x04000000) and compares
+them with the reference after the inference (outside the timing). TX transfers are split into pieces
+of the DMA length register (1 MB with `c_sg_length_width 20`; the accelerator ignores tlast on its
+input). It prints `RUNTIME min avg max`, the time per layer (`LAYER l transfers bytes us`: from the
+end of the previous layer's last transfer to the end of this layer's last one) and, on the KV260,
+`POWER` and `ENERGY` (see below). The host-side conversion of results into the next layer's stream is
+not done on the board: the blob holds that stream, built from the reference (identical when the
+results are correct, which the app checks).
+
+- JTAG writes DDR at 0.2-0.35 MB/s (KV260, 15 or 30 MHz JTAG clock); the streams compress about 10x
+  with lz4.
+- Power (`oe_power.h`, also in `openeye_test.c`): KV260 only (INA260 at PS I2C1 0x40 found by its
+  IDs, only register reads). Idle 3 s, the net in a loop for 10 s (at least 3 inferences) with the
+  power register sampled every 1 ms during the DMA waits, idle 3 s again. `ENERGY total` = busy power
+  x time per inference (whole SoM, 5 V input), `dynamic` = (busy - mean idle) x time per inference.
+
 ## 9. Open points
 
 - RTL timing fixes from section 5 (would give 200 MHz with margin on all three boards).
@@ -359,6 +392,15 @@ cd /home/lebold/work/vitis_openeye
 - `-pl_mhz` and `-avoid_rects` in `create_project.tcl` are not committed yet.
 
 ## 10. Milestone 1: scalability on ZCU104 and KV260 (set 2026-12-22)
+
+All results in one place: `/storage_hdd/lebold/openeye/RESULTS/` (`README.md`, `TABLES.md`, `board_runs.csv`,
+`builds.csv`, `simulations.csv`; regenerate with `collect_results.py` there). Caveat (2026-12-27): the VGG-16
+and MobileNet blobs used the default quantization shift, so the activations are almost all zero after a few
+layers; dense times hold, sparse times are too optimistic (zero activations are skipped). Sparse was
+re-measured on 2026-12-28/29 with blobs generated with `OPENEYE_CALIBRATE_QUANT=1` (same bitstreams, all 192
+runs bit-exact, 10-15 % slower than before); `TABLES.md` compares dense, sparse calibrated and sparse old. Doing
+so found a fault of the sparse weight stream (trailing zero words dropped while the hardware reads them, so the
+first layer took the last layer's weights from the second inference on), fixed in `wght_stream_mapper.py`.
 
 Goal: show how OpenEye scales with the number of clusters, on the boards, dense and sparse, with
 inference time and energy consumption at 200 MHz.
@@ -397,6 +439,28 @@ To do before the boards:
 - Simulation (decided 2026-12-22): the full-size net is tested with Verilator, all layers in parallel
   (isolated runs, `make run_isolated SIM=verilator`); the whole net in one Icarus run is not feasible. Small versions pass
   (`pytest test/cocotb_fpga/test_vgg16.py`, input 32, alpha 0.0625/0.125, 1x1 and 2x2).
+- Full-size result (2026-12-22, Verilator 5.052, 2x2, 4 input channels with the 4th zero, 70 % zero
+  weights, `OPENEYE_SEED=1 OPENEYE_LAYER_SEED=1`, `SIZE_X_WIDTH=15`, `OUTPUT_SIZE=1000`): all 16 layers
+  pass isolated, dense and sparse (all checks; PE operand check only dense). Wall time 6.3 h dense,
+  3.7 h sparse (16 processes in parallel). Simulated time per layer at 100 MHz (10 ns clock), DMA
+  transfers included (testbench sends one 64-bit word per cycle):
+
+  | Layer | dense ms | sparse ms | | Layer | dense ms | sparse ms |
+  |---|---|---|---|---|---|---|
+  | conv2d | 75 | 57 | | conv2d_8 | 924 | 650 |
+  | conv2d_1 | 827 | 590 | | conv2d_9 | 924 | 641 |
+  | conv2d_2 | 410 | 286 | | conv2d_10 | 243 | 178 |
+  | conv2d_3 | 808 | 565 | | conv2d_11 | 243 | 178 |
+  | conv2d_4 | 461 | 319 | | conv2d_12 | 243 | 178 |
+  | conv2d_5 | 915 | 637 | | dense | 352 | 432 |
+  | conv2d_6 | 915 | 626 | | dense_1 | 57 | 70 |
+  | conv2d_7 | 462 | 322 | | dense_2 | 14 | 18 |
+  | **sum** | **7871** | **5748** | | | | |
+
+  Sparse is 1.42x faster on the convs, but slower on the dense layers (open point). The chained run
+  of the whole net would take about 40 h; instead `make run_segments SEGMENT_LENGTH=2` checks every
+  hand-over in overlapping pairs of layers in parallel (same verdict as the chain on the small VGG and
+  on a negative control, see CLAUDE.md); full-size pairs started 2026-12-24.
 - Board app: results that go through the host (1x1) need the ARM to build the next iact stream from
   the received data; the bench app only replays fixed streams so far.
 - Sparse (decided 2026-12-22): weights with 70 % zeros (pruned), for the sparse and the dense build
@@ -418,16 +482,372 @@ To do before the boards:
 - Collected with the DSE framework (`dse/`, campaign YAML -> SQLite/CSV), one campaign for this
   milestone.
 
+### First board results: small VGG-16 on the ZCU104 (2026-12-24)
+
+Small version of the net (`VGG_INPUT_SIZE=32 VGG_ALPHA=0.125`, 4th input channel zero, 70 % zero
+weights, `QUANTIZE_OUTPUT=1`, `OPENEYE_BIAS_STEP=1`, `QUANT_AMOUNT=64`), IP 1.4, every build
+simulated first in the same configuration (Verilator, isolated and chained). All runs 10/10
+correct, no AXI timeout. Details, logs and streams: `/storage_hdd/lebold/openeye/RESULTS.md`.
+
+| Clusters | Buffers (iact/psum/wght) | Mode | BRAM tiles | 100 MHz | 187.5 MHz |
+|---|---|---|---|---|---|
+| 2x1 | 12/14/16 | dense | 263 (84 %) | 10.45 ms | 5.84 ms |
+| 2x1 | 12/14/16 | sparse | 305 (98 %) | 8.99 ms | 5.32 ms |
+| 2x2 | 12/13/15 | dense | 265 (85 %) | 6.82 ms | 3.92 ms |
+| 2x2 | 12/13/15 | sparse | 307 (98 %) | 6.11 ms | 3.70 ms |
+
+Scaling series with the same buffers 12/13/15 for all sizes (time per inference, board; all 10/10):
+
+| Clusters (cols x rows) | dense 100 MHz | dense 187.5 MHz | sparse 100 MHz | sparse 187.5 MHz | BRAM dense / sparse |
+|---|---|---|---|---|---|
+| 1x1 | 20.22 ms | 11.31 ms | 13.03 ms | 7.48 ms | 114 / 124 |
+| 1x2 | 10.73 ms | 6.01 ms | 9.31 ms | 5.52 ms | 164 / 185 |
+| 2x1 | 10.48 ms | 5.87 ms | 9.05 ms | 5.36 ms | 164 / 185 |
+| 2x2 | 6.82 ms | 3.92 ms | 6.11 ms | 3.70 ms | 265 / 307 |
+| 1x4 | 6.78 ms | 3.90 ms | 6.08 ms | 3.67 ms | 265 / 307 |
+
+1 -> 4 clusters is 2.97x faster dense and 2.13x sparse; the DMA transfer of the streams (1.7-3.3 MB
+per inference, 8 bytes per cycle) does not shrink with the array. The board is 3-8 % slower than the
+simulation. All builds meet timing at 100 and 187.5 MHz (WNS +0.35 to +0.97 ns at 187.5 MHz).
+
+KV260 series (same net and settings, IP 1.4; buffers iact/psum/wght chosen to fit the 144 RAMB36;
+all 16 runs 10/10 correct, no AXI timeout; every build simulated first, Verilator, isolated and
+chained, all pass):
+
+| Clusters (cols x rows) | Buffers | dense 100 MHz | dense 187.5 MHz | sparse 100 MHz | sparse 187.5 MHz | LUT dense / sparse | BRAM tiles dense / sparse | WNS 187.5 dense / sparse |
+|---|---|---|---|---|---|---|---|---|
+| 1x1 | 12/13/15 | 20.27 ms | 11.28 ms | 13.08 ms | 7.45 ms | 20,480 / 23,519 | 114 / 124 | +0.407 / +0.329 |
+| 1x2 | 11/12/14 | 10.82 ms | 6.04 ms | 9.42 ms | 5.54 ms | 30,232 / 35,853 | 54.5 / 65 | +0.672 / +0.462 |
+| 2x1 | 11/12/14 | 10.57 ms | 5.89 ms | 9.17 ms | 5.38 ms | 28,950 / 34,747 | 54.5 / 65 | +0.431 / +0.432 |
+| 2x2 | 11/11/13 | 6.94 ms | 3.98 ms | 6.27 ms | 3.73 ms | 46,560 / 58,495 | 54.5 / 65 | +0.385 / +0.299 |
+
+The KV260 times are within 1-2 % of the ZCU104 ones for the same cluster count (same PS, same PL
+clock); the smaller buffers cost no measurable time on this net.
+
+- Block RAM is the limit: about 120 RAMB36 per cluster with 12/14/16 (weights 48, psums 2 x 29, iact
+  constructor 15); synthesis uses no URAM for the buffers (4 URAM in all builds). 2x2 with 12/14/16
+  needs 458 RAMB36 (312 available).
+- With smaller buffers the last dense layer (512 x 1000) is split into tiles to the host. The board
+  app now reads back every tile: `generate_dma_header.py --plan demo/plan.pkl` writes
+  `DMA_OUTPUT_PARTS`, the length of each part and a byte mask (undefined bytes), `openeye_test.c`
+  receives one output per tile. Needs a quantized last layer.
+- The sparse weight stream is larger than the dense one despite 70 % zeros (2x1: 3.17 vs 1.67 MB).
+- Streams for the board come from the Python-only plan (`make gen_files`); with fixed seeds they are
+  byte-identical to the streams of the simulation (checked with md5 for 2x1 and 2x2).
+
+### PARALLEL_MACS=2 on the KV260 (2026-12-24)
+
+Small VGG-16 as above, IP 1.5, bench app (`oe_bench.c`, 5 checked runs, then a power loop with the
+INA260). Sparse with `PARALLEL_MACS=2` works since the encoder fix of 2026-12-24 (rows end on a word
+boundary, `doc/sparse_weight_encoding.md`); all builds simulated first (Verilator, isolated and
+chained), all runs 5/5 correct. Energy = busy power x time per inference; dynamic = (busy - idle) x time.
+
+| Clusters | Buffers | Mode | 100 MHz | 187.5 MHz | Energy/inf 187.5 MHz total / dynamic | BRAM tiles |
+|---|---|---|---|---|---|---|
+| 1x1 | 12/13/15 | dense | 10.73 ms | (6.01 ms) | 22.6 / 0.38 mJ | |
+| 1x1 | 12/13/**14** | sparse | 9.28 ms | 5.34 ms | 21.1 / 0.77 mJ | 130 |
+| 1x2 | 11/12/14 | dense | 6.95 ms | (4.01 ms) | 15.5 / 0.51 mJ | |
+| 1x2 | 11/12/14 | sparse | 6.24 ms | 3.65 ms | 15.0 / 0.73 mJ | |
+| 2x1 | 11/12/14 | dense | (6.83 ms) | 3.83 ms | 15.5 / 0.48 mJ | |
+| 2x1 | 11/12/14 | sparse | 6.06 ms | 3.54 ms | 14.6 / 0.70 mJ | |
+| 2x2 | 11/11/13 | dense | 4.37 ms | 2.51 ms | 10.8 / 0.47 mJ | |
+| 2x2 | 11/11/13 | sparse | (4.68 ms) | 2.72 ms | 12.0 / 0.69 mJ | 121 |
+
+Values in brackets: the UART line of that run was garbled, time taken from the energy line. Logs:
+`/storage_hdd/lebold/openeye/bench/kv260_*`.
+
+- 1x1 sparse with PM=2 and wght buffer 15 needs 154 RAMB36 (144 available). With two weights per word the
+  word of the wght buffer is twice as wide, so one address bit less holds the same weights:
+  `BUFFER_WIDTH_WGHT=14` fits (130 tiles), no RTL change, same results.
+- The weight SPad of the PEs has `WGHT_DATA_WORDS = 192 / PARALLEL_MACS` words (`PE_cluster.v`, since
+  2026-12-24; before always 192, of which the mapper used only 192 / `PARALLEL_MACS`). With PM=2 that is 128
+  instead of 256 LUTRAM entries per PE (of twice the width). The board results above are from builds before
+  this change; it was checked in simulation (all eight PM2 configurations above, chained and isolated).
+
+### Full-size VGG-16 on the boards (2026-12-24)
+
+VGG-16 224x224, alpha 1, 1000 classes, 4th input channel zero, 70 % zero weights, `QUANTIZE_OUTPUT=1`,
+buffers 12/13/15, `SIZE_X_WIDTH=15`, `URAM_BUFFERS=3` (IP 1.5). fc1 (25088 inputs) is split along the
+inputs (Split-K, CLAUDE.md "Tiling"); all conv results go through the host. One inference is 1157
+transfers on 2x2 (970 on 2x4), 384 MB (dense) / 514 MB (sparse) in, 8.8 MB back; the blob is lz4
+compressed (84-126 MB) for the JTAG download and unpacked by the app. The host-side conversion between
+layers is not timed: the blob holds the input streams of every layer, computed by the Python model, and
+the app compares every received output with the reference. All builds meet timing; all runs 5/5 correct.
+
+| Board | Clusters | Mode | 100 MHz | 187.5 MHz | Energy/inf 187.5 MHz total / dynamic |
+|---|---|---|---|---|---|
+| ZCU104 | 2x2 | dense | 8.48 s | 4.58 s | (no sensor) |
+| ZCU104 | 2x2 | sparse | 5.17 s | 2.83 s | |
+| ZCU104 | 2x4 | dense | 4.80 s | 2.61 s | |
+| ZCU104 | 2x4 | sparse | 3.23 s | 1.80 s | |
+| KV260 | 2x2 | dense | 8.49 s | 4.58 s | 18.2 / 0.36 J |
+| KV260 | 2x2 | sparse | 5.18 s | 2.83 s | 11.6 / 0.24 J |
+
+- The full net has not been simulated with these board settings (too long); the board runs check every
+  output against the reference. The pairs of the full net with 17/19/19 run in simulation (Verilator,
+  `run_segments`).
+- Both boards share one `hw_server`: two board runs at the same time made the KV260 reset fail and gave an
+  S2MM timeout on the ZCU104. Run the boards one after the other.
+
+### KV260 campaign: all cluster sizes, PM1/PM2, dense/sparse (IP 1.6, 2026-12-25)
+
+One build per configuration with the settings of the full net (buffers 12/13/15, `SIZE_X_WIDTH=15`,
+`URAM_BUFFERS=3`, `QUANT_AMOUNT=64`), IP 1.6 (`WGHT_DATA_WORDS = 192 / PARALLEL_MACS`), 100 and 187.5 MHz:
+32 builds, all meet timing. Every configuration simulated first with the small net (Verilator, chained
+and isolated, 32/32 pass). Bench app on the KV260, one board run after the other: 5 checked inferences,
+then idle power (3 s) and a loop of at least 10 s with the INA260 (whole board, 12 V input). Time, power
+and energy are read from the DDR of the app (`VALUES` line of `oe_board.tcl`). Energy per inference:
+total = P busy x time, dynamic = (P busy - P idle) x time. Scripts and logs:
+`/storage_hdd/lebold/openeye/bench/m1/`, tables: `m1_report.py`.
+
+Resources (187.5 MHz builds):
+
+| Clusters | PM | Mode | LUT | BRAM | URAM | WNS 187.5 |
+|---|---|---|---|---|---|---|
+| 1x1 | 1 | dense | 20716 | 63 | 16 | 0.415 |
+| 1x1 | 1 | sparse | 24173 | 63 | 16 | 0.415 |
+| 1x1 | 2 | dense | 24526 | 63 | 16 | 0.319 |
+| 1x1 | 2 | sparse | 28160 | 63 | 16 | 0.375 |
+| 1x2 | 1 | dense | 30520 | 63 | 20 | 0.402 |
+| 1x2 | 1 | sparse | 36362 | 63 | 20 | 0.358 |
+| 1x2 | 2 | dense | 37076 | 63 | 28 | 0.399 |
+| 1x2 | 2 | sparse | 44005 | 63 | 28 | 0.358 |
+| 2x1 | 1 | dense | 29610 | 63 | 20 | 0.503 |
+| 2x1 | 1 | sparse | 35161 | 63 | 20 | 0.408 |
+| 2x1 | 2 | dense | 35991 | 63 | 28 | 0.419 |
+| 2x1 | 2 | sparse | 43236 | 63 | 28 | 0.226 |
+| 2x2 | 1 | dense | 47402 | 63 | 36 | 0.363 |
+| 2x2 | 1 | sparse | 58973 | 63 | 36 | 0.226 |
+| 2x2 | 2 | dense | 61071 | 63 | 44 | 0.269 |
+| 2x2 | 2 | sparse | 75240 | 63 | 52 | 0.055 |
+
+With IP 1.6 the PE weight SPads (PM2: 128 words) are LUTRAM; with 192 / 256 words (IP 1.5) Vivado put them
+into RAMB18. 2x2 PM2 sparse, same settings: IP 1.5 87 BRAM tiles, 74,673 LUT (4,137 as memory); IP 1.6
+63 tiles, 75,240 LUT (6,393 as memory). The change frees 24 BRAM tiles for about 570 LUTs.
+
+### small VGG-16 (32x32, alpha 0.125)
+
+| Clusters | PM | Mode | MHz | correct | time/inf | P idle | P busy | E/inf total | E/inf dynamic |
+|---|---|---|---|---|---|---|---|---|---|
+| 1x1 | 1 | dense | 100 | 5/0err | 20.11 ms | 3600 mW | 3599 mW | 72.38 mJ | -0.02 mJ |
+| 1x1 | 1 | dense | 187.5 | 5/0err | 11.12 ms | 3664 mW | 3710 mW | 41.26 mJ | 0.51 mJ |
+| 1x1 | 1 | sparse | 100 | 5/0err | 12.92 ms | 3606 mW | 3630 mW | 46.90 mJ | 0.31 mJ |
+| 1x1 | 1 | sparse | 187.5 | 5/0err | 7.29 ms | 3680 mW | 3765 mW | 27.43 mJ | 0.62 mJ |
+| 1x1 | 2 | dense | 100 | 5/0err | 10.73 ms | 3604 mW | 3606 mW | 38.69 mJ | 0.02 mJ |
+| 1x1 | 2 | dense | 187.5 | 5/0err | 5.93 ms | 3679 mW | 3730 mW | 22.12 mJ | 0.30 mJ |
+| 1x1 | 2 | sparse | 100 | 5/0err | 9.23 ms | 3610 mW | 3667 mW | 33.85 mJ | 0.53 mJ |
+| 1x1 | 2 | sparse | 187.5 | 5/0err | 5.32 ms | 3693 mW | 3828 mW | 20.35 mJ | 0.72 mJ |
+| 1x2 | 1 | dense | 100 | 5/0err | 10.67 ms | 3620 mW | 3635 mW | 38.79 mJ | 0.16 mJ |
+| 1x2 | 1 | dense | 187.5 | 5/0err | 5.92 ms | 3709 mW | 3778 mW | 22.35 mJ | 0.41 mJ |
+| 1x2 | 1 | sparse | 100 | 5/0err | 9.21 ms | 3638 mW | 3701 mW | 34.09 mJ | 0.58 mJ |
+| 1x2 | 1 | sparse | 187.5 | 5/0err | 5.33 ms | 3737 mW | 3892 mW | 20.76 mJ | 0.83 mJ |
+| 1x2 | 2 | dense | 100 | 5/0err | 6.93 ms | 3641 mW | 3683 mW | 25.52 mJ | 0.29 mJ |
+| 1x2 | 2 | dense | 187.5 | 5/0err | 3.92 ms | 3747 mW | 3869 mW | 15.15 mJ | 0.48 mJ |
+| 1x2 | 2 | sparse | 100 | 5/0err | 6.22 ms | 3654 mW | 3741 mW | 23.28 mJ | 0.54 mJ |
+| 1x2 | 2 | sparse | 187.5 | 5/0err | 3.64 ms | 3784 mW | 3965 mW | 14.43 mJ | 0.66 mJ |
+| 2x1 | 1 | dense | 100 | 5/0err | 10.43 ms | 3614 mW | 3628 mW | 37.85 mJ | 0.15 mJ |
+| 2x1 | 1 | dense | 187.5 | 5/0err | 5.78 ms | 3706 mW | 3775 mW | 21.81 mJ | 0.40 mJ |
+| 2x1 | 1 | sparse | 100 | 5/0err | 8.95 ms | 3628 mW | 3692 mW | 33.05 mJ | 0.57 mJ |
+| 2x1 | 1 | sparse | 187.5 | 5/0err | 5.18 ms | 3739 mW | 3892 mW | 20.16 mJ | 0.79 mJ |
+| 2x1 | 2 | dense | 100 | 5/0err | 6.76 ms | 3639 mW | 3679 mW | 24.88 mJ | 0.27 mJ |
+| 2x1 | 2 | dense | 187.5 | 5/0err | 3.82 ms | 3744 mW | 3859 mW | 14.74 mJ | 0.44 mJ |
+| 2x1 | 2 | sparse | 100 | 5/0err | 6.05 ms | 3653 mW | 3737 mW | 22.59 mJ | 0.51 mJ |
+| 2x1 | 2 | sparse | 187.5 | 5/0err | 3.53 ms | 3776 mW | 3960 mW | 13.99 mJ | 0.65 mJ |
+| 2x2 | 1 | dense | 100 | 5/0err | 6.77 ms | 3670 mW | 3726 mW | 25.23 mJ | 0.38 mJ |
+| 2x2 | 1 | dense | 187.5 | 5/0err | 3.84 ms | 3807 mW | 3947 mW | 15.16 mJ | 0.54 mJ |
+| 2x2 | 1 | sparse | 100 | 5/0err | 6.06 ms | 3705 mW | 3805 mW | 23.05 mJ | 0.61 mJ |
+| 2x2 | 1 | sparse | 187.5 | 5/0err | 3.56 ms | 3894 mW | 4096 mW | 14.57 mJ | 0.72 mJ |
+| 2x2 | 2 | dense | 100 | 5/0err | 4.33 ms | 3710 mW | 3797 mW | 16.46 mJ | 0.38 mJ |
+| 2x2 | 2 | dense | 187.5 | 5/0err | 2.48 ms | 3890 mW | 4076 mW | 10.13 mJ | 0.46 mJ |
+| 2x2 | 2 | sparse | 100 | 5/0err | 4.55 ms | 3746 mW | 3868 mW | 17.60 mJ | 0.55 mJ |
+| 2x2 | 2 | sparse | 187.5 | 5/0err | 2.70 ms | 3962 mW | 4189 mW | 11.31 mJ | 0.61 mJ |
+
+#### Full VGG-16 (224x224), KV260
+
+| Clusters | PM | Mode | MHz | correct | time/inf | P idle | P busy | E/inf total | E/inf dynamic |
+|---|---|---|---|---|---|---|---|---|---|
+| 1x1 | 1 | dense | 100 | 5/0err | 28.701 s | 3581 mW | 3551 mW | 101.92 J | -861.03 mJ |
+| 1x1 | 1 | dense | 187.5 | 5/0err | 15.374 s | 3651 mW | 3637 mW | 55.91 J | -215.23 mJ |
+| 1x1 | 1 | sparse | 100 | 5/0err | 15.779 s | 3590 mW | 3560 mW | 56.17 J | -473.36 mJ |
+| 1x1 | 1 | sparse | 187.5 | 5/0err | 8.484 s | 3662 mW | 3656 mW | 31.02 J | -50.90 mJ |
+| 1x1 | 2 | dense | 100 | 5/0err | 14.857 s | 3590 mW | 3563 mW | 52.94 J | -401.15 mJ |
+| 1x1 | 2 | dense | 187.5 | 5/0err | 7.962 s | 3664 mW | 3666 mW | 29.19 J | 15.92 mJ |
+| 1x1 | 2 | sparse | 100 | 5/0err | 8.754 s | 3599 mW | 3580 mW | 31.34 J | -166.32 mJ |
+| 1x1 | 2 | sparse | 187.5 | 5/0err | 4.737 s | 3681 mW | 3695 mW | 17.50 J | 66.32 mJ |
+| 1x2 | 1 | dense | 100 | 5/0err | 15.299 s | 3610 mW | 3586 mW | 54.86 J | -367.17 mJ |
+| 1x2 | 1 | dense | 187.5 | 5/0err | 8.210 s | 3701 mW | 3713 mW | 30.49 J | 98.52 mJ |
+| 1x2 | 1 | sparse | 100 | 5/0err | 8.883 s | 3622 mW | 3610 mW | 32.07 J | -106.59 mJ |
+| 1x2 | 1 | sparse | 187.5 | 5/0err | 4.815 s | 3721 mW | 3747 mW | 18.04 J | 125.19 mJ |
+| 1x2 | 2 | dense | 100 | 5/0err | 8.128 s | 3627 mW | 3628 mW | 29.49 J | 8.13 mJ |
+| 1x2 | 2 | dense | 187.5 | 5/0err | 4.383 s | 3738 mW | 3789 mW | 16.61 J | 223.53 mJ |
+| 1x2 | 2 | sparse | 100 | 5/0err | 4.981 s | 3645 mW | 3654 mW | 18.20 J | 44.83 mJ |
+| 1x2 | 2 | sparse | 187.5 | 5/0err | 2.715 s | 3776 mW | 3842 mW | 10.43 J | 179.22 mJ |
+| 2x1 | 1 | dense | 100 | 5/0err | 15.260 s | 3607 mW | 3582 mW | 54.66 J | -381.51 mJ |
+| 2x1 | 1 | dense | 187.5 | 5/0err | 8.184 s | 3700 mW | 3711 mW | 30.37 J | 90.03 mJ |
+| 2x1 | 1 | sparse | 100 | 5/0err | 8.848 s | 3618 mW | 3605 mW | 31.90 J | -115.02 mJ |
+| 2x1 | 1 | sparse | 187.5 | 5/0err | 4.794 s | 3726 mW | 3751 mW | 17.98 J | 119.86 mJ |
+| 2x1 | 2 | dense | 100 | 5/0err | 8.093 s | 3627 mW | 3626 mW | 29.35 J | -8.09 mJ |
+| 2x1 | 2 | dense | 187.5 | 5/0err | 4.363 s | 3735 mW | 3782 mW | 16.50 J | 205.07 mJ |
+| 2x1 | 2 | sparse | 100 | 5/0err | 4.942 s | 3646 mW | 3652 mW | 18.05 J | 29.65 mJ |
+| 2x1 | 2 | sparse | 187.5 | 5/0err | 2.695 s | 3767 mW | 3838 mW | 10.35 J | 191.38 mJ |
+| 2x2 | 1 | dense | 100 | 5/0err | 8.483 s | 3661 mW | 3675 mW | 31.18 J | 118.76 mJ |
+| 2x2 | 1 | dense | 187.5 | 5/0err | 4.577 s | 3799 mW | 3882 mW | 17.77 J | 379.92 mJ |
+| 2x2 | 1 | sparse | 100 | 5/0err | 5.178 s | 3699 mW | 3716 mW | 19.24 J | 88.02 mJ |
+| 2x2 | 1 | sparse | 187.5 | 5/0err | 2.828 s | 3889 mW | 3974 mW | 11.24 J | 240.40 mJ |
+| 2x2 | 2 | dense | 100 | 5/0err | 4.550 s | 3703 mW | 3751 mW | 17.07 J | 218.39 mJ |
+| 2x2 | 2 | dense | 187.5 | 5/0err | 2.469 s | 3886 mW | 4026 mW | 9.94 J | 345.65 mJ |
+| 2x2 | 2 | sparse | 100 | 5/0err | 3.040 s | 3736 mW | 3796 mW | 11.54 J | 182.38 mJ |
+| 2x2 | 2 | sparse | 187.5 | 5/0err | 1.681 s | 3957 mW | 4110 mW | 6.91 J | 257.13 mJ |
+
+- All 64 runs (small and full net) 5/5 correct. The full net is not simulated with these settings; every
+  output is compared with the reference of the Python model.
+- 2x2 PM2 sparse at 187.5 MHz: 1.68 s and 6.9 J per inference; 1x1 PM1 dense at 100 MHz: 28.7 s, 102 J.
+  PM2 halves the time nearly everywhere (1.8-1.9x), sparse (70 % zero weights) gives 1.6-1.8x on the full
+  net; 1 -> 4 clusters 3.4x (dense PM1) to 2.8x (sparse PM2).
+- Idle power grows with the array and the clock (3.58 W 1x1 at 100 MHz to 3.96 W 2x2 PM2 sparse at
+  187.5 MHz): the board idles at about 3.6 W, so total energy per inference follows the time.
+- "Dynamic" (busy - idle) is not reliable when the PL load is small (1x1 and 100 MHz on the full net): the
+  values become negative. Idle is measured while the CPU polls the INA260, busy while it polls the DMA;
+  this difference (about -30 mW) is larger than the PL load there. Use the total energy, or compare the
+  busy power of two configurations.
+
+### ZCU104 campaign: 1 to 4 cluster rows, PM1/PM2, dense/sparse (IP 1.6, 2026-12-25)
+
+Same settings and procedure as the KV260 campaign, with 3 and 4 cluster rows in addition (1x1 to 2x4,
+columns x rows): 64 builds, all meet timing (tightest: 2x4 PM2 sparse, WNS +0.103 ns, URAM 96/96). The 32
+new configurations (3 and 4 rows) were simulated with the small net first (Verilator, chained and isolated,
+all pass). Power: IRPS5401 PMBus regulators (I2C 0x43 pages 0-2, 0x44 pages 0-4; VOUT x IOUT, only PAGE
+writes, after the MFR_ID check), one rail every 2 ms; "P" is the sum of all rails, VCCINT is 0x43 page 0
+(0.85 V). Scripts and logs: `/storage_hdd/lebold/openeye/bench/m1z/`, tables: `report_zcu104.md`.
+
+Resources (187.5 MHz builds):
+
+| Clusters | PM | Mode | LUT | BRAM | URAM | WNS 187.5 |
+|---|---|---|---|---|---|---|
+| 1x1 | 1 | dense | 20717 | 63 | 16 | 0.656 |
+| 1x1 | 1 | sparse | 24202 | 63 | 16 | 0.289 |
+| 1x1 | 2 | dense | 24523 | 63 | 16 | 0.677 |
+| 1x1 | 2 | sparse | 28146 | 63 | 16 | 0.952 |
+| 1x2 | 1 | dense | 30500 | 63 | 20 | 0.883 |
+| 1x2 | 1 | sparse | 36339 | 63 | 20 | 1.144 |
+| 1x2 | 2 | dense | 37071 | 63 | 28 | 0.436 |
+| 1x2 | 2 | sparse | 44023 | 63 | 28 | 0.805 |
+| 1x3 | 1 | dense | 38862 | 48 | 24 | 0.795 |
+| 1x3 | 1 | sparse | 47785 | 48 | 32 | 0.622 |
+| 1x3 | 2 | dense | 48968 | 48 | 32 | 0.725 |
+| 1x3 | 2 | sparse | 59351 | 48 | 40 | 0.447 |
+| 1x4 | 1 | dense | 47612 | 63 | 36 | 0.576 |
+| 1x4 | 1 | sparse | 59129 | 63 | 36 | 0.658 |
+| 1x4 | 2 | dense | 61028 | 63 | 44 | 0.698 |
+| 1x4 | 2 | sparse | 75061 | 63 | 52 | 0.334 |
+| 2x1 | 1 | dense | 29614 | 63 | 20 | 0.950 |
+| 2x1 | 1 | sparse | 35142 | 63 | 20 | 1.009 |
+| 2x1 | 2 | dense | 36017 | 63 | 28 | 0.542 |
+| 2x1 | 2 | sparse | 43208 | 63 | 28 | 0.701 |
+| 2x2 | 1 | dense | 47415 | 63 | 36 | 0.575 |
+| 2x2 | 1 | sparse | 58841 | 63 | 36 | 0.422 |
+| 2x2 | 2 | dense | 61090 | 63 | 44 | 0.409 |
+| 2x2 | 2 | sparse | 75011 | 63 | 52 | 0.413 |
+| 2x3 | 1 | dense | 64703 | 48 | 44 | 0.298 |
+| 2x3 | 1 | sparse | 81920 | 48 | 52 | 0.398 |
+| 2x3 | 2 | dense | 84922 | 48 | 60 | 0.256 |
+| 2x3 | 2 | sparse | 105650 | 48 | 76 | 0.355 |
+| 2x4 | 1 | dense | 82194 | 63 | 60 | 0.156 |
+| 2x4 | 1 | sparse | 105075 | 63 | 68 | 0.294 |
+| 2x4 | 2 | dense | 108716 | 63 | 84 | 0.176 |
+| 2x4 | 2 | sparse | 136683 | 93 | 96 | 0.103 |
+
+#### Full VGG-16 (224x224), ZCU104
+
+| Clusters | PM | Mode | MHz | correct | time/inf | P idle | P busy | E/inf total | E/inf dynamic | VCCINT idle | VCCINT busy | E/inf VCCINT dyn |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1x1 | 1 | dense | 100 | 5/0err | 28.683 s | 4511 mW | 4514 mW | 129.47 J | 86.05 mJ | 1911 mW | 1911 mW | 0.00 mJ |
+| 1x1 | 1 | dense | 187.5 | 5/0err | 15.378 s | 4613 mW | 4620 mW | 71.05 J | 107.65 mJ | 2018 mW | 2018 mW | 0.00 mJ |
+| 1x1 | 1 | sparse | 100 | 5/0err | 15.765 s | 4516 mW | 4522 mW | 71.29 J | 94.59 mJ | 1911 mW | 1911 mW | 0.00 mJ |
+| 1x1 | 1 | sparse | 187.5 | 5/0err | 8.483 s | 4616 mW | 4626 mW | 39.24 J | 84.83 mJ | 2017 mW | 2018 mW | 8.48 mJ |
+| 1x1 | 2 | dense | 100 | 5/0err | 14.851 s | 4514 mW | 4520 mW | 67.13 J | 89.11 mJ | 1911 mW | 1912 mW | 14.85 mJ |
+| 1x1 | 2 | dense | 187.5 | 5/0err | 7.969 s | 4624 mW | 4631 mW | 36.90 J | 55.78 mJ | 2018 mW | 2019 mW | 7.97 mJ |
+| 1x1 | 2 | sparse | 100 | 5/0err | 8.741 s | 4513 mW | 4526 mW | 39.56 J | 113.64 mJ | 1912 mW | 1912 mW | 0.00 mJ |
+| 1x1 | 2 | sparse | 187.5 | 5/0err | 4.738 s | 4619 mW | 4651 mW | 22.04 J | 151.61 mJ | 2018 mW | 2028 mW | 47.38 mJ |
+| 1x2 | 1 | dense | 100 | 5/0err | 15.294 s | 4517 mW | 4521 mW | 69.14 J | 61.18 mJ | 1912 mW | 1912 mW | 0.00 mJ |
+| 1x2 | 1 | dense | 187.5 | 5/0err | 8.209 s | 4624 mW | 4722 mW | 38.76 J | 804.49 mJ | 2018 mW | 2110 mW | 755.24 mJ |
+| 1x2 | 1 | sparse | 100 | 5/0err | 8.872 s | 4519 mW | 4556 mW | 40.42 J | 328.26 mJ | 1913 mW | 1939 mW | 230.67 mJ |
+| 1x2 | 1 | sparse | 187.5 | 5/0err | 4.814 s | 4730 mW | 4752 mW | 22.88 J | 105.92 mJ | 2124 mW | 2124 mW | 0.00 mJ |
+| 1x2 | 2 | dense | 100 | 5/0err | 8.126 s | 4534 mW | 4630 mW | 37.62 J | 780.05 mJ | 1927 mW | 2014 mW | 706.92 mJ |
+| 1x2 | 2 | dense | 187.5 | 5/0err | 4.384 s | 4730 mW | 4816 mW | 21.11 J | 377.03 mJ | 2124 mW | 2197 mW | 320.03 mJ |
+| 1x2 | 2 | sparse | 100 | 5/0err | 4.966 s | 4600 mW | 4633 mW | 23.01 J | 163.89 mJ | 1999 mW | 2017 mW | 89.40 mJ |
+| 1x2 | 2 | sparse | 187.5 | 5/0err | 2.716 s | 4816 mW | 4870 mW | 13.23 J | 146.67 mJ | 2211 mW | 2236 mW | 67.90 mJ |
+| 1x3 | 1 | dense | 100 | 5/0err | 12.024 s | 4533 mW | 4622 mW | 55.58 J | 1.07 J | 1927 mW | 2011 mW | 1.01 J |
+| 1x3 | 1 | dense | 187.5 | 5/0err | 6.488 s | 4723 mW | 4835 mW | 31.37 J | 726.64 mJ | 2123 mW | 2220 mW | 629.33 mJ |
+| 1x3 | 1 | sparse | 100 | 5/0err | 6.992 s | 4617 mW | 4630 mW | 32.37 J | 90.90 mJ | 2017 mW | 2016 mW | -6.99 mJ |
+| 1x3 | 1 | sparse | 187.5 | 5/0err | 3.807 s | 4835 mW | 4862 mW | 18.51 J | 102.78 mJ | 2230 mW | 2236 mW | 22.84 mJ |
+| 1x3 | 2 | dense | 100 | 5/0err | 6.360 s | 4613 mW | 4643 mW | 29.53 J | 190.80 mJ | 2019 mW | 2033 mW | 89.04 mJ |
+| 1x3 | 2 | dense | 187.5 | 5/0err | 3.447 s | 4820 mW | 4945 mW | 17.04 J | 430.83 mJ | 2231 mW | 2332 mW | 348.11 mJ |
+| 1x3 | 2 | sparse | 100 | 5/0err | 4.000 s | 4629 mW | 4744 mW | 18.97 J | 459.95 mJ | 2024 mW | 2119 mW | 379.96 mJ |
+| 1x3 | 2 | sparse | 187.5 | 5/0err | 2.200 s | 4923 mW | 5005 mW | 11.01 J | 180.44 mJ | 2320 mW | 2364 mW | 96.82 mJ |
+| 1x4 | 1 | dense | 100 | 5/0err | 8.518 s | 4620 mW | 4728 mW | 40.27 J | 919.89 mJ | 2018 mW | 2115 mW | 826.20 mJ |
+| 1x4 | 1 | dense | 187.5 | 5/0err | 4.601 s | 4829 mW | 4970 mW | 22.87 J | 648.73 mJ | 2236 mW | 2355 mW | 547.51 mJ |
+| 1x4 | 1 | sparse | 100 | 5/0err | 5.209 s | 4729 mW | 4749 mW | 24.74 J | 104.18 mJ | 2123 mW | 2124 mW | 5.21 mJ |
+| 1x4 | 1 | sparse | 187.5 | 5/0err | 2.853 s | 4941 mW | 5045 mW | 14.39 J | 296.73 mJ | 2336 mW | 2406 mW | 199.72 mJ |
+| 1x4 | 2 | dense | 100 | 5/0err | 4.571 s | 4727 mW | 4817 mW | 22.02 J | 411.39 mJ | 2124 mW | 2201 mW | 351.96 mJ |
+| 1x4 | 2 | dense | 187.5 | 5/0err | 2.485 s | 4941 mW | 5129 mW | 12.74 J | 467.11 mJ | 2336 mW | 2499 mW | 405.00 mJ |
+| 1x4 | 2 | sparse | 100 | 5/0err | 3.057 s | 4730 mW | 4834 mW | 14.78 J | 317.89 mJ | 2124 mW | 2202 mW | 238.42 mJ |
+| 1x4 | 2 | sparse | 187.5 | 5/0err | 1.700 s | 5046 mW | 5199 mW | 8.84 J | 260.17 mJ | 2442 mW | 2545 mW | 175.15 mJ |
+| 2x1 | 1 | dense | 100 | 5/0err | 15.254 s | 4516 mW | 4526 mW | 69.04 J | 152.54 mJ | 1912 mW | 1920 mW | 122.03 mJ |
+| 2x1 | 1 | dense | 187.5 | 5/0err | 8.188 s | 4707 mW | 4734 mW | 38.76 J | 221.08 mJ | 2100 mW | 2124 mW | 196.52 mJ |
+| 2x1 | 1 | sparse | 100 | 5/0err | 8.833 s | 4519 mW | 4559 mW | 40.27 J | 353.33 mJ | 1922 mW | 1952 mW | 265.00 mJ |
+| 2x1 | 1 | sparse | 187.5 | 5/0err | 4.797 s | 4715 mW | 4744 mW | 22.76 J | 139.11 mJ | 2123 mW | 2125 mW | 9.59 mJ |
+| 2x1 | 2 | dense | 100 | 5/0err | 8.088 s | 4604 mW | 4619 mW | 37.36 J | 121.31 mJ | 2016 mW | 2021 mW | 40.44 mJ |
+| 2x1 | 2 | dense | 187.5 | 5/0err | 4.361 s | 4729 mW | 4833 mW | 21.08 J | 453.55 mJ | 2124 mW | 2218 mW | 409.94 mJ |
+| 2x1 | 2 | sparse | 100 | 5/0err | 4.931 s | 4605 mW | 4661 mW | 22.98 J | 276.13 mJ | 2018 mW | 2054 mW | 177.51 mJ |
+| 2x1 | 2 | sparse | 187.5 | 5/0err | 2.697 s | 4828 mW | 4938 mW | 13.32 J | 296.62 mJ | 2230 mW | 2307 mW | 207.64 mJ |
+| 2x2 | 1 | dense | 100 | 5/0err | 8.475 s | 4611 mW | 4698 mW | 39.81 J | 737.31 mJ | 2018 mW | 2092 mW | 627.13 mJ |
+| 2x2 | 1 | dense | 187.5 | 5/0err | 4.581 s | 4837 mW | 4967 mW | 22.75 J | 595.54 mJ | 2234 mW | 2350 mW | 531.40 mJ |
+| 2x2 | 1 | sparse | 100 | 5/0err | 5.170 s | 4626 mW | 4725 mW | 24.43 J | 511.82 mJ | 2022 mW | 2105 mW | 429.10 mJ |
+| 2x2 | 1 | sparse | 187.5 | 5/0err | 2.833 s | 4942 mW | 4998 mW | 14.16 J | 158.65 mJ | 2336 mW | 2364 mW | 79.32 mJ |
+| 2x2 | 2 | dense | 100 | 5/0err | 4.544 s | 4674 mW | 4767 mW | 21.66 J | 422.60 mJ | 2067 mW | 2147 mW | 363.52 mJ |
+| 2x2 | 2 | dense | 187.5 | 5/0err | 2.471 s | 4943 mW | 5087 mW | 12.57 J | 355.77 mJ | 2336 mW | 2457 mW | 298.95 mJ |
+| 2x2 | 2 | sparse | 100 | 5/0err | 3.028 s | 4729 mW | 4791 mW | 14.51 J | 187.76 mJ | 2123 mW | 2157 mW | 102.97 mJ |
+| 2x2 | 2 | sparse | 187.5 | 5/0err | 1.685 s | 5027 mW | 5187 mW | 8.74 J | 269.54 mJ | 2421 mW | 2528 mW | 180.26 mJ |
+| 2x3 | 1 | dense | 100 | 5/0err | 7.828 s | 4629 mW | 4744 mW | 37.14 J | 900.28 mJ | 2021 mW | 2124 mW | 806.33 mJ |
+| 2x3 | 1 | dense | 187.5 | 5/0err | 4.261 s | 4944 mW | 5085 mW | 21.67 J | 600.85 mJ | 2337 mW | 2455 mW | 502.84 mJ |
+| 2x3 | 1 | sparse | 100 | 5/0err | 5.095 s | 4732 mW | 4807 mW | 24.49 J | 382.13 mJ | 2124 mW | 2174 mW | 254.75 mJ |
+| 2x3 | 1 | sparse | 187.5 | 5/0err | 2.823 s | 5052 mW | 5207 mW | 14.70 J | 437.53 mJ | 2444 mW | 2551 mW | 302.04 mJ |
+| 2x3 | 2 | dense | 100 | 5/0err | 4.262 s | 4731 mW | 4880 mW | 20.80 J | 634.98 mJ | 2124 mW | 2254 mW | 554.01 mJ |
+| 2x3 | 2 | dense | 187.5 | 5/0err | 2.340 s | 5050 mW | 5303 mW | 12.41 J | 591.92 mJ | 2443 mW | 2664 mW | 517.05 mJ |
+| 2x3 | 2 | sparse | 100 | 5/0err | 3.001 s | 4838 mW | 4980 mW | 14.94 J | 426.12 mJ | 2230 mW | 2341 mW | 333.10 mJ |
+| 2x3 | 2 | sparse | 187.5 | 5/0err | 1.687 s | 5263 mW | 5489 mW | 9.26 J | 381.21 mJ | 2655 mW | 2816 mW | 271.57 mJ |
+| 2x4 | 1 | dense | 100 | 5/0err | 4.799 s | 4761 mW | 4885 mW | 23.44 J | 595.07 mJ | 2154 mW | 2266 mW | 537.49 mJ |
+| 2x4 | 1 | dense | 187.5 | 5/0err | 2.614 s | 5149 mW | 5331 mW | 13.94 J | 475.84 mJ | 2542 mW | 2701 mW | 415.71 mJ |
+| 2x4 | 1 | sparse | 100 | 5/0err | 3.237 s | 4846 mW | 4969 mW | 16.08 J | 398.16 mJ | 2242 mW | 2336 mW | 304.28 mJ |
+| 2x4 | 1 | sparse | 187.5 | 5/0err | 1.802 s | 5258 mW | 5467 mW | 9.85 J | 376.68 mJ | 2655 mW | 2809 mW | 277.55 mJ |
+| 2x4 | 2 | dense | 100 | 5/0err | 2.781 s | 4856 mW | 5055 mW | 14.06 J | 553.45 mJ | 2248 mW | 2423 mW | 486.70 mJ |
+| 2x4 | 2 | dense | 187.5 | 5/0err | 1.541 s | 5260 mW | 5615 mW | 8.65 J | 547.19 mJ | 2655 mW | 2966 mW | 479.37 mJ |
+| 2x4 | 2 | sparse | 100 | 5/0err | 2.107 s | 5029 mW | 5156 mW | 10.86 J | 267.55 mJ | 2422 mW | 2500 mW | 164.32 mJ |
+| 2x4 | 2 | sparse | 187.5 | 5/0err | 1.203 s | 5498 mW | 5843 mW | 7.03 J | 415.05 mJ | 2890 mW | 3150 mW | 312.79 mJ |
+
+- All 64 full runs 5/5 correct (and 64/64 with the small net).
+- 2x4 PM2 sparse at 187.5 MHz: 1.20 s and 7.0 J per inference, 12.8x faster than 1x1 PM1 dense (15.4 s,
+  71 J). 1 -> 8 clusters: 5.9x (PM1 dense, 187.5 MHz) to 3.9x (PM2 sparse); 1 -> 4 rows on one column:
+  3.3x (PM1 dense) to 2.8x (PM2 sparse).
+- Three rows scale worse than two or four (1x2 -> 1x3 PM1 dense 8.21 -> 6.49 s, 1.27x). Not analyzed; a likely cause is that psum
+  rotation needs a power-of-two number of rows.
+- Times match the KV260 within 0.5 % (same design and clock). The ZCU104 rails draw more (4.5-5.5 W
+  sum vs 3.6-4.0 W KV260 board), so the energy per inference is about 25 % higher.
+- VCCINT rises from 1.91 W (1x1, 100 MHz) to 2.89/3.15 W idle/busy (2x4 PM2 sparse, 187.5 MHz); most of
+  it is static and clock power of the larger array, the busy-idle difference is at most about 0.3 W. The
+  dynamic columns are noisy (round robin over 8 rails, CPU polling in idle), use the total energy.
+
 ### Open points and blockers
 
 | Point | State |
 |---|---|
-| 4 cluster rows | supported by RTL and mapping (tested in simulation, e.g. 11x11 and 5x5 kernels on 4 rows); 1x4 and 2x4 have not been built for a board yet. |
+| 4 cluster rows | supported by RTL and mapping (tested in simulation, e.g. 11x11 and 5x5 kernels on 4 rows); 1x4 runs on the ZCU104 (small VGG, 2026-12-24); 2x4 runs on the ZCU104 with `URAM_BUFFERS=3` (full VGG-16, 2026-12-24). |
 | True 200 MHz on ZCU104/KV260 | the PS IOPLL (1500 MHz) only gives 187.5 MHz (section 5). Needs another clock source (other PS PLL, or an MMCM in the PL). |
-| Timing at 200 MHz | dense 1x1 meets it on ZCU104/KV260 (at 187.5 MHz with margin, section 5). Sparse 1x1 failed at 200 MHz on the zu19 (WNS -0.404 ns, path `wght_data_handler/overhead_reg` -> `overhead_new_calc_reg` in the PE, 93 % routing). Larger arrays have not been built at 200 MHz yet. |
-| Sparse on the boards | never run on a board. Sparse with random zero weights (pruned) **works in simulation since 2026-12-22**: two faults of the host weight stream were fixed in Python, no RTL change (streams of different length were cut to the first PE's length; zeros at region ends could make `data_pipeline_wght.v` store a word of 0 that the next word overwrites), see `doc/sparse_weight_encoding.md`. `pytest -n 16 test/cocotb_fpga/test_sparse_weights.py` (5-95 % zeros, zero channel, 2x2, 2x4, 64 filters) and the pruned VGG-16 cases of `test_vgg16.py` (70 % zeros, zero 4th channel, 1x1 and 2x2, sparse chained) pass. Still open: `PARALLEL_MACS=2` with random zeros, and channel counts that are no multiple of the channel group (e.g. 6). |
-| Fit | whether 2x2 fits the KV260 (K26) and 2x4 the ZCU104 (xczu7ev) is not known: the builds decide. |
-| Network | **VGG-16 in full size** (224x224, alpha 1, 13 convs, 3 dense, 1000 classes), see below. |
+| Timing at 200 MHz | dense 1x1 meets it on ZCU104/KV260 (at 187.5 MHz with margin, section 5). Sparse 1x1 failed at 200 MHz on the zu19 (WNS -0.404 ns, path `wght_data_handler/overhead_reg` -> `overhead_new_calc_reg` in the PE, 93 % routing). On the ZCU104 all builds of the series (1x1 to 2x2 and 1x4, dense and sparse) meet 187.5 MHz (WNS +0.35 to +0.97 ns, 2026-12-24). |
+| Sparse on the boards | runs on the ZCU104 since 2026-12-24 (small VGG, 70 % zeros, all sizes of the series, 10/10). Sparse with random zero weights (pruned) **works in simulation since 2026-12-22**: two faults of the host weight stream were fixed in Python, no RTL change (streams of different length were cut to the first PE's length; zeros at region ends could make `data_pipeline_wght.v` store a word of 0 that the next word overwrites), see `doc/sparse_weight_encoding.md`. `pytest -n 16 test/cocotb_fpga/test_sparse_weights.py` (5-95 % zeros, zero channel, 2x2, 2x4, 64 filters) and the pruned VGG-16 cases of `test_vgg16.py` (70 % zeros, zero 4th channel, 1x1 and 2x2, sparse chained) pass. `PARALLEL_MACS=2` with random zeros works since 2026-12-24 (rows end on a word boundary, `doc/sparse_weight_encoding.md`; KV260 PM2 sparse 1x2, 2x1, 2x2 5/5). Still open: channel counts that are no multiple of the channel group (e.g. 6). |
+| Fit / URAM | Block RAM limits the array: 2x2 fits the ZCU104 only with buffers 12/13/15 (85-98 % BRAM), 2x4 and the KV260 (144 RAMB36) need the URAM (ZCU104 96, K26 64). Solved with `URAM_BUFFERS` (IP 1.5): wght and psum buffers in URAM, 2x4 on the ZCU104 and 2x2 with the full-VGG settings on the KV260 fit and meet 187.5 MHz. |
+| Network | **VGG-16 in full size** runs on ZCU104 (2x2, 2x4) and KV260 (2x2), see "Full-size VGG-16 on the boards". Open: 1x1, 1x2, 2x1 and 1x4 with the full net. |
 | Power resolution | ZCU104: no visible load change of the rail sum with 1x1 (section 7); KV260: 3.57 W idle -> 3.66 W busy. Energy per inference comes from long loops and the idle/busy difference. Larger arrays should show more. |
-| IP | version 1.4 (GAP, ReLU6) is packaged; no board build with it yet. |
+| IP | version 1.5 (`URAM_BUFFERS`, `/home/lebold/work/ip_repo_15`) is used by all builds since 2026-12-24. |
 
