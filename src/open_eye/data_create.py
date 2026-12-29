@@ -277,10 +277,27 @@ def create_net(layer_mode, filters, kernelsize_x, kernelsize_y, inputsize_x, inp
                     return tf.keras.layers.ReLU(name=name.replace("conv2d", "relu"))(x) if relu else x
                 return apply
 
+            # RESNET_DEPTH=18: ImageNet ResNet-18 instead (64 to 512 filters times RESNET_ALPHA, 4 stages of 2
+            # blocks, RESNET_INPUT_SIZE e.g. 224): 7x7 stem with stride 2, then 2x2 instead of 3x3 max pooling
+            # with stride 2 (same sizes for even inputs, as for AlexNet); RESNET_STAGES/RESNET_BLOCKS are ignored.
+            # RESNET_DEPTH=34: the same with 3, 4, 6 and 3 blocks per stage.
+            depth = int(os.environ.get("RESNET_DEPTH", 0))
+            if depth not in (0, 18, 34):
+                raise ValueError(f"RESNET_DEPTH={depth}: only 18 and 34 are supported.")
+            imagenet = depth in (18, 34)
+            stage_blocks = [blocks] * stages
+            if imagenet:
+                stages = 4
+                stage_blocks = [2, 2, 2, 2] if depth == 18 else [3, 4, 6, 3]
+                width = lambda stage: max(int(64 * 2**stage * alpha), 2)
             inputs = tf.keras.Input(shape=(size, size, channels), name="input_layer")
-            x = conv("stem_conv2d", width(0), (3, 3), relu=True)(inputs)
+            if imagenet:
+                x = conv("stem_conv2d", width(0), (7, 7), 2, relu=True)(inputs)
+                x = tf.keras.layers.MaxPooling2D((2, 2), strides=(2, 2), name="stem_max_pooling2d")(x)
+            else:
+                x = conv("stem_conv2d", width(0), (3, 3), relu=True)(inputs)
             for stage in range(stages):
-                for block in range(blocks):
+                for block in range(stage_blocks[stage]):
                     name, stride = f"s{stage}b{block}", 2 if stage and not block else 1
                     path = conv(f"{name}_a_conv2d", width(stage), (3, 3), stride, relu=True)(x)
                     path = conv(f"{name}_b_conv2d", width(stage), (3, 3))(path)
