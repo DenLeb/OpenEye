@@ -704,6 +704,11 @@ class ConvWghtStreamMapper(WghtStreamMapper):
         sub-word would count as a position and shift the region end).
         """
         sparse = bool(params.SPARSITY_EN)
+        if sparse:
+            # A weight outside the array (e.g. the missing filters of a partly filled last filter set) is a
+            # zero weight: sent as [0, 0] it would be dropped by data_pipeline_wght.v, and with it the end
+            # of the region.
+            region = [(0, False) if forced else (val, forced) for val, forced in region]
 
         def encode(force):
             entries, counter = [], carry
