@@ -85,8 +85,8 @@
 ///   GLOBAL_POOLING        - 1: global average pooling behind the residual add (global_pooling_unit)
 ///   GAP_MULT_WIDTH        - Width of the unsigned factor of the global average pooling
 ///   URAM_BUFFERS          - Buffers in Xilinx UltraRAM (ram_style "ultra"), one bit each: bit 0 weight
-///                           buffer, bit 1 psum buffers, bit 2 RAMs of the iact_stream_constructors;
-///                           0: the synthesis tool decides
+///                           buffer, bit 1 psum buffers, bit 2 RAMs of the iact_stream_constructors,
+///                           bit 3 iact buffer; 0: the synthesis tool decides
 ///   WGHT_PER_PE           - Weight words per PE
 ///   IACT_MEM_ADDR_WORDS   - Number of activation memory words
 ///   PSUM_MEM_ADDR_WORDS  - Number of partial-sum memory words
@@ -167,7 +167,7 @@ module OpenEye_FPGA #(
       parameter RESIDUAL_MULT_WIDTH = 16, // Signed factors of the residual add
       parameter GLOBAL_POOLING = 1,       // 1: build the global average pooling behind the residual add
       parameter GAP_MULT_WIDTH = 16,      // Unsigned factor of the global average pooling
-      parameter URAM_BUFFERS = 0,         // UltraRAM: bit 0 weights, bit 1 psums, bit 2 iact constructors
+      parameter URAM_BUFFERS = 0,         // UltraRAM: bit 0 weights, bit 1 psums, bit 2 iact constructors, bit 3 iact buffer
       parameter IACT_ADDR_PER_PE = 9,
       parameter PSUM_PER_PE = 32,
   `else
@@ -2406,7 +2406,8 @@ end
         RAM_SP #(
             .DataWidth(IACT_RAM_CELLS_WORD_BITWIDTH),
             .AddrWidth(BUFFER_WIDTH_IACT),
-            .Pipelined(1)
+            .Pipelined(1),
+            .UltraRam((URAM_BUFFERS / 8) % 2)       // bit 3: iact buffer in UltraRAM
         ) iact_layer_buffer (
             .clk_i(clk_i),
             .rd_en_i((iact_buffer_en_r[j_gen] & !iact_buffer_en_w[j_gen]) | residual_read),

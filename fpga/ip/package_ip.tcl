@@ -114,7 +114,7 @@ allow_range $core PAGU_LEVELS_IACT_READ 2 8
 allow_range $core {PAGU_LEVELS_IACT_WRITE PAGU_LEVELS_PSUM} 1 8
 allow_range $core PSUM_DELAY_STAGES 1 64
 allow_range $core GAP_MULT_WIDTH 2 24
-allow_range $core URAM_BUFFERS 0 7               ;# bit 0 weights, bit 1 psums, bit 2 iact constructors
+allow_range $core URAM_BUFFERS 0 15              ;# bit 0 weights, bit 1 psums, bit 2 iact constructors, bit 3 iact buffer
 
 # GUI pages
 set pages {
