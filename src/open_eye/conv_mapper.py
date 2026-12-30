@@ -172,7 +172,7 @@ class ConvMapper(LayerMapper):
                 "choose_iact_buffer_input": layer_params.choose_iact_storage_input,
                 "needed_psum_storage_cycles_reg": layer_params.psum_storage_cycles,
                 "iact_channel_max_cycles": layer_params.diff_iact_layer,
-                "used_wght_per_PE": math.ceil(layer_params.used_wght_per_PE / params.PARALLEL_MACS),
+                "used_wght_per_PE": layer_params.wght_words_per_PE(params),
                 "filters": layer_params.used_psum_per_PE,
                 "needed_y_cls_reg": layer_params.used_Y_cluster,
                 "needed_iact_cycles_reg": layer_params.needed_Iact_writes,

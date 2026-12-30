@@ -894,7 +894,13 @@ class LayerParameters:
         """Calculate transmission iterations needed at the PE level for IACT/WGHT/PSUM."""
         self.iact_transmissions_pe = math.ceil(self.diff_iact_layer / self.kernel_per_pe_cluster)
 
-        if ((self.filters * self.used_iact_per_PE) // self.different_kernels_per_calculation) <= params.Wghts_per_PE:
+        # Every activation starts at a new weight word (PARALLEL_MACS weights each), so with an odd filter
+        # count per PE the SPad holds used_iact_per_PE * ceil(filters / PARALLEL_MACS) words (wght_words_per_PE).
+        pm = int(params.PARALLEL_MACS)
+        padded_wghts = lambda filters: math.ceil(filters / pm) * pm * self.used_iact_per_PE
+        if ((self.filters * self.used_iact_per_PE) // self.different_kernels_per_calculation) <= params.Wghts_per_PE and (
+            pm == 1 or padded_wghts(math.ceil(self.filters / self.different_kernels_per_calculation)) <= params.Wghts_per_PE
+        ):
             if self.filters // self.different_kernels_per_calculation <= 32:
                 self.used_psum_per_PE = math.ceil(self.filters / self.different_kernels_per_calculation)
                 self.wght_transmissions_pe = math.ceil(
@@ -907,6 +913,8 @@ class LayerParameters:
         else:
             capacity = 160 if self.kernel_size[0] == 5 else 128 if self.kernel_size[0] == 1 else params.Wghts_per_PE
             wght_factor = math.ceil((self.filters * self.used_iact_per_PE) / capacity)
+            while pm > 1 and padded_wghts(math.ceil(self.filters / wght_factor)) > capacity:
+                wght_factor += 1
             self.used_wght_per_PE = math.ceil(self.filters / wght_factor) * self.used_iact_per_PE
             self.used_psum_per_PE = math.ceil(self.filters / wght_factor)
             self.wght_transmissions_pe = (
@@ -1310,7 +1318,11 @@ class LayerParameters:
                 pm = int(params.PARALLEL_MACS)
                 return int(self.used_wght_per_PE) * math.ceil(2 / pm)
             return int(self.used_wght_per_PE)
-        return math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
+        pm = int(params.PARALLEL_MACS)
+        if pm > 1 and not self.fully_connected and int(self.used_wght_per_PE) == int(self.used_iact_per_PE) * int(self.used_psum_per_PE):
+            # Every activation starts at a new word (see calculate_pe_transmissions)
+            return int(self.used_iact_per_PE) * math.ceil(int(self.used_psum_per_PE) / pm)
+        return math.ceil(self.used_wght_per_PE / pm)
 
     def residual_registers(self):
         """Registers of the residual add; none if the hardware does not add (their registers may be left out)."""
@@ -1875,7 +1887,7 @@ class LayerParameters:
             self.needed_wght_transmissions
             * params.Clusters_Y
             * params.NUM_GLB_WGHT
-            * math.ceil(self.used_wght_per_PE / params.PARALLEL_MACS)
+            * self.wght_words_per_PE(params)
             * 3
         )
         self.trans_cycles_psum = self.used_psum_per_PE * params.Clusters_X
