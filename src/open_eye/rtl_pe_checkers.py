@@ -443,6 +443,10 @@ def compare_tile_results(dut, oep, references, ref_results):
     return errors == 0, addresses
 
 
+PE_READY_WAIT_CYCLES = 100000  # cycles a PE may still compute after results_ready
+PE_READY_SETTLE_CYCLES = 4  # cycles after psum_ready_o of such a PE in which its psums may still change
+
+
 def _get_pe(dut, cl_x, cl_y, pe_x, pe_y):
     cluster = dut.OpenEye_Parallel.gen_x[cl_x].gen_y[cl_y].OpenEye_Cluster.pe_cluster
     return cluster.gen_X[pe_x].gen_Y[pe_y].pe
@@ -469,22 +473,34 @@ def _read_pe_psums(pe, oep, count):
     return [None if v is None else _signed(v & ((1 << bits) - 1), bits) for v in psums]
 
 
-def compare_pe_psums(dut, oep, reference, pass_idx):
-    """Compare the partial sums of all active PEs with the reference for one pass."""
+def compare_pe_psums(dut, oep, reference, pass_idx, pes=None, defer=None, quiet=False):
+    """Compare the partial sums of the active PEs (or of `pes`) with the reference for one pass.
+
+    With a list `defer`, a PE whose psum_ready_o is not set yet or whose psums differ is appended to it
+    instead of being counted;
+    `quiet` counts mismatches without logging them.
+    """
     bits = int(oep.DATA_PSUM_BITWIDTH)
     wrong_pes = 0
     logged = 0
-    pes = np.argwhere(reference.active == 1).tolist()
+    if pes is None:
+        pes = np.argwhere(reference.active == 1).tolist()
     for cl_x, cl_y, pe_y, pe_x in pes:
         where = (pass_idx, cl_x, cl_y, pe_x, pe_y)
         pe = _get_pe(dut, cl_x, cl_y, pe_x, pe_y)
+        ready = str(pe.psum_ready_o.value) == "1"
+        if not ready and defer is not None:
+            defer.append([cl_x, cl_y, pe_y, pe_x])
+            continue
         expected = [_signed(int(v) & ((1 << bits) - 1), bits) for v in reference.expected(*where)]
         actual = _read_pe_psums(pe, oep, len(expected))
-        ready = str(pe.psum_ready_o.value) == "1"
         if ready and actual == expected:
             continue
+        if defer is not None:
+            defer.append([cl_x, cl_y, pe_y, pe_x])
+            continue
         wrong_pes += 1
-        if logged >= MAX_LOGGED:
+        if quiet or logged >= MAX_LOGGED:
             continue
         logged += 1
         logger.error(
@@ -526,7 +542,29 @@ async def check_pe_psums(dut, oep, reference, layer_name):
             and int(pipeline.fsm_psum_current_state.value) == CALCULATE_PSUM
         )
         if is_ready and not was_ready:
-            wrong, total = compare_pe_psums(dut, oep, reference, pass_idx)
+            # In sparse mode results_ready can rise while PEs behind the first row still compute (the
+            # psums are passed on with a handshake), and the last MAC result may reach the SPad a few
+            # cycles after psum_ready_o. A PE that is not ready or differs is compared again in the
+            # PE_READY_SETTLE_CYCLES cycles after its psum_ready_o (errors only logged at the last try).
+            waiting = []
+            wrong, total = compare_pe_psums(dut, oep, reference, pass_idx, defer=waiting)
+            tries = {}
+            for _ in range(PE_READY_WAIT_CYCLES):
+                if not waiting:
+                    break
+                await RisingEdge(dut.clk_i)
+                for p in list(waiting):
+                    if str(_get_pe(dut, p[0], p[1], p[3], p[2]).psum_ready_o.value) != "1":
+                        continue
+                    tries[tuple(p)] = tries.get(tuple(p), 0) + 1
+                    last = tries[tuple(p)] >= PE_READY_SETTLE_CYCLES
+                    if not compare_pe_psums(dut, oep, reference, pass_idx, pes=[p], quiet=not last)[0]:
+                        waiting.remove(p)
+                    elif last:
+                        wrong += 1
+                        waiting.remove(p)
+            if waiting:
+                wrong += compare_pe_psums(dut, oep, reference, pass_idx, pes=waiting)[0]
             assert wrong == 0, (
                 f"{wrong} of {total} PEs hold wrong partial sums in pass {pass_idx} "
                 f"of {reference.num_passes} (layer {layer_name})"
