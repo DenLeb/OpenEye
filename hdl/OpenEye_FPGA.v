@@ -87,6 +87,8 @@
 ///   URAM_BUFFERS          - Buffers in Xilinx UltraRAM (ram_style "ultra"), one bit each: bit 0 weight
 ///                           buffer, bit 1 psum buffers, bit 2 RAMs of the iact_stream_constructors,
 ///                           bit 3 iact buffer; 0: the synthesis tool decides
+///   IACT_CONSTRUCTOR_SHRINK - Address bits fewer in the RAMs of the iact_stream_constructors than
+///                           BUFFER_WIDTH_IACT + 5 - log2(CLUSTERS) (fewer input rows fit, more tiles)
 ///   WGHT_PER_PE           - Weight words per PE
 ///   IACT_MEM_ADDR_WORDS   - Number of activation memory words
 ///   PSUM_MEM_ADDR_WORDS  - Number of partial-sum memory words
@@ -168,6 +170,7 @@ module OpenEye_FPGA #(
       parameter GLOBAL_POOLING = 1,       // 1: build the global average pooling behind the residual add
       parameter GAP_MULT_WIDTH = 16,      // Unsigned factor of the global average pooling
       parameter URAM_BUFFERS = 0,         // UltraRAM: bit 0 weights, bit 1 psums, bit 2 iact constructors, bit 3 iact buffer
+      parameter IACT_CONSTRUCTOR_SHRINK = 0, // address bits fewer in the iact_stream_constructor RAMs
       parameter IACT_ADDR_PER_PE = 9,
       parameter PSUM_PER_PE = 32,
   `else
@@ -204,7 +207,7 @@ module OpenEye_FPGA #(
     parameter ROUTER_MODES_WGHT = 1,
     parameter ROUTER_MODES_PSUM = 3,
 
-    parameter BUFFER_WIDTH_IACT_STREAM_CONSTRUCTOR = BUFFER_WIDTH_IACT + 5 - $clog2(CLUSTERS),
+    parameter BUFFER_WIDTH_IACT_STREAM_CONSTRUCTOR = BUFFER_WIDTH_IACT + 5 - $clog2(CLUSTERS) - IACT_CONSTRUCTOR_SHRINK,
     parameter real FSM_IACT_RTR_CCLS_A = (CLUSTERS * NUM_GLB_IACT),
     parameter real FSM_IACT_RTR_CCLS_B = DMA_BITWIDTH / ROUTER_MODES_IACT,
     parameter real FSM_IACT_RTR_CCLS = FSM_IACT_RTR_CCLS_A / FSM_IACT_RTR_CCLS_B,
@@ -2719,6 +2722,7 @@ end
         .GAP_MULT_WIDTH          (GAP_MULT_WIDTH),
         .GLOBAL_POOLING          (GLOBAL_POOLING),
         .IACT_ADDR_PER_PE        (IACT_ADDR_PER_PE),
+        .IACT_CONSTRUCTOR_SHRINK (IACT_CONSTRUCTOR_SHRINK),
         .IACT_RAM_CELLS          (IACT_RAM_CELLS),
         .KERNEL_WIDTH            (KERNEL_WIDTH),
         .LIMIT_SIZE_IACT         (LIMIT_SIZE_IACT),

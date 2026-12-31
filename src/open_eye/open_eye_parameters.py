@@ -323,6 +323,11 @@ class OpenEyeParameters(object):
         self.URAM_BUFFERS = int(os.getenv("URAM_BUFFERS") or 0)
         if not 0 <= self.URAM_BUFFERS <= 15:
             raise ValueError(f"URAM_BUFFERS = {self.URAM_BUFFERS}: a bit mask from 0 to 15")
+        # Address bits fewer in the RAMs of the iact_stream_constructors (depth BUFFER_WIDTH_IACT + 5 - log2(clusters)
+        # without it): saves block RAM, fewer input rows fit, so layers are split into more tiles.
+        self.IACT_CONSTRUCTOR_SHRINK = int(os.getenv("IACT_CONSTRUCTOR_SHRINK") or 0)
+        if not 0 <= self.IACT_CONSTRUCTOR_SHRINK <= 4:
+            raise ValueError(f"IACT_CONSTRUCTOR_SHRINK = {self.IACT_CONSTRUCTOR_SHRINK}: from 0 to 4")
 
         # Psum rotation (the rows of a kernel package take turns in storing the results): 1 builds the
         # hardware for it, 0 leaves it out. Always 0 with one cluster row, where there is nothing to rotate.

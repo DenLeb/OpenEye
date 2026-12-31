@@ -1385,7 +1385,7 @@ class LayerParameters:
             parts = max(len(self.rel_layers["Previous_Layer"].get(self.prev_layers[0], ())), 1) if "concat" in self.prev_layers[0] else 1
         rows = params.iact_buffer_values(parts) // (self.iact_size_x * self.padded_channels)
         # ADDRWIDTH of iact_stream_constructor; iact_buffer_words_per_write has the same width
-        words = (1 << (params.BUFFER_WIDTH_IACT + 5 - math.ceil(math.log2(params.Clusters)))) - 1
+        words = (1 << (params.BUFFER_WIDTH_IACT + 5 - math.ceil(math.log2(params.Clusters)) - params.IACT_CONSTRUCTOR_SHRINK)) - 1
         per_row = self.iact_repetitions_per_write * self.stored_channel_groups()
         if "depthwise" in self.layer_name:
             per_row *= params.NUM_GLB_IACT  # see iact_buffer_words_per_write

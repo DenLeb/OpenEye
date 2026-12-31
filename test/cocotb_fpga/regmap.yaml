@@ -45,7 +45,7 @@ registers:
   - {name: send_data_out, width: 1}
   - {name: iact_x_line_repetitions_reg, width: int(SIZE_X_WIDTH), enable: int(CLUSTER_ROWS) > 1}
   - {name: fsm_psum_limit, width: int(TRANS_PSUM_WIDTH)}
-  - {name: iact_buffer_words_per_write, width: int(BUFFER_WIDTH_IACT) + 5 - ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS)))}
+  - {name: iact_buffer_words_per_write, width: int(BUFFER_WIDTH_IACT) + 5 - ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS))) - int(IACT_CONSTRUCTOR_SHRINK)}
   - {name: iact_words_per_compute, width: int(COMPUTE_CYCLE_WIDTH)}
   - {name: pooling_mode, width: 1, enable: int(AVERAGE_POOLING)}
   - {name: gemm_mode, width: 1}
@@ -53,9 +53,9 @@ registers:
   - {name: psum_output_words, width: int(TRANS_PSUM_WIDTH)}
   # Nested loops of the PAGUs, innermost loop first. Each entry of psum_pagu_inc is {cluster, address}.
   - {name: iact_read_limit, width: int(LIMIT_SIZE_IACT), count: int(PAGU_LEVELS_IACT_READ)}
-  - {name: iact_read_inc, width: int(BUFFER_WIDTH_IACT) + 5 - ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS))), count: int(PAGU_LEVELS_IACT_READ)}
+  - {name: iact_read_inc, width: int(BUFFER_WIDTH_IACT) + 5 - ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS))) - int(IACT_CONSTRUCTOR_SHRINK), count: int(PAGU_LEVELS_IACT_READ)}
   - {name: iact_write_limit, width: int(LIMIT_SIZE_IACT), count: int(PAGU_LEVELS_IACT_WRITE)}
-  - {name: iact_write_inc, width: int(BUFFER_WIDTH_IACT) + 5 - ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS))), count: int(PAGU_LEVELS_IACT_WRITE)}
+  - {name: iact_write_inc, width: int(BUFFER_WIDTH_IACT) + 5 - ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS))) - int(IACT_CONSTRUCTOR_SHRINK), count: int(PAGU_LEVELS_IACT_WRITE)}
   - {name: psum_pagu_limit, width: int(LIMIT_SIZE_PSUM), count: int(PAGU_LEVELS_PSUM)}
   - {name: psum_pagu_inc, width: "int(BUFFER_WIDTH_PSUM) + max(ceil(log2(int(CLUSTER_ROWS)*int(CLUSTER_COLUMNS))), 1)", count: int(PAGU_LEVELS_PSUM)}
   - {name: concat_limit, width: int(BUFFER_WIDTH_IACT) + ceil(log2(int(IACT_RAM_CELLS))), enable: int(BRANCHES) > 1}
