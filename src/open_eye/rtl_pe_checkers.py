@@ -519,7 +519,7 @@ def compare_pe_psums(dut, oep, reference, pass_idx, pes=None, defer=None, quiet=
                     ref,
                     "X" if dut_value is None else dut_value,
                 )
-    if wrong_pes > logged:
+    if wrong_pes > logged and not quiet:
         logger.error("... and %d further PEs with wrong partial sums.", wrong_pes - logged)
     return wrong_pes, len(pes)
 
