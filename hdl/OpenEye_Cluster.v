@@ -86,6 +86,7 @@
 ///   ext_mem_iact_data_i     - Input activation data from top modul
 ///   ext_mem_iact_enable_i   - Enable input activation data transfer from top modul
 ///   ext_mem_iact_ready_o    - Ready signal for input activation data transfer to top modul
+///   pe_iact_ready_o         - Iact ready of the PE cluster itself, before the router (ROUTER_PIPELINE)
 ///   ext_mem_wght_data_i     - Weights data from top modul
 ///   ext_mem_wght_enable_i   - Enable weights data transfer from top modul
 ///   ext_mem_wght_ready_o    - Ready signal for weight data transfer to top modul
@@ -152,6 +153,7 @@ module OpenEye_Cluster #(
     input  [ IACT_MEM_ADDR_BITS*NUM_GLB_IACT-1:0] ext_mem_iact_addr_i,
     input  [                    NUM_GLB_IACT-1:0] ext_mem_iact_enable_i,
     output [                    NUM_GLB_IACT-1:0] ext_mem_iact_ready_o,
+    output [                    NUM_GLB_IACT-1:0] pe_iact_ready_o,  // Iact ready of the PEs (not through the router)
 
     input  [TRANS_BITWIDTH_WGHT*NUM_GLB_WGHT-1:0] ext_mem_wght_data_i,
     input  [                    NUM_GLB_WGHT-1:0] ext_mem_wght_enable_i,
@@ -256,6 +258,7 @@ module OpenEye_Cluster #(
   ///IACT Wire
 
   wire [                    NUM_GLB_IACT-1:0] pe_iact_ready;
+  assign pe_iact_ready_o = pe_iact_ready;
   wire [TRANS_BITWIDTH_IACT*NUM_GLB_IACT-1:0] pe_iact_data;
   wire [                    NUM_GLB_IACT-1:0] pe_iact_enable;
 

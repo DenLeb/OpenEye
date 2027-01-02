@@ -336,6 +336,10 @@ class ConvMapper(LayerMapper):
                         val = 25
                 else:
                     val = 3 if cl_y == 0 else 33
+                    if getattr(params, "ROUTER_PIPELINE", 0):
+                        # Mode 33 takes the iacts from the side, ROUTER_PIPELINE=1 has no side iact link.
+                        raise ValueError("Iact router modes 3/33 (one PE row per cluster over several "
+                                         "cluster rows) need the side link, which ROUTER_PIPELINE=1 leaves out")
                 flat_values.extend([val] * (clusters_x * num_glb_iact))
             return self._pack_router_values(flat_values, params.DMA_BITWIDTH, params.Iact_Router_Bits)
 

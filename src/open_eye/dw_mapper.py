@@ -111,6 +111,8 @@ class DWMapper(LayerMapper):
             if ((cl_y + 1) % used_y) == 0:
                 return 17
             return 25
+        # Modes 3/33 take the iacts from the side: not reachable (used_PEs_Y is the kernel height, several
+        # cluster rows only for kernels above PE_ROWS); ROUTER_PIPELINE=1 has no side iact link.
         return 3 if cl_y == 0 else 33
 
     def write_working_parameters(self, params, layer_params, layer_repetition):

@@ -254,6 +254,10 @@ module OpenEye_Parallel #(
   wire [TRANS_BITWIDTH_IACT*CLUSTERS*NUM_GLB_IACT-1:0] iact_data_i_w;
   wire [                    CLUSTERS*NUM_GLB_IACT-1:0] iact_enable_i_w;
   wire [                    CLUSTERS*NUM_GLB_IACT-1:0] iact_ready_o_w;
+  // ROUTER_PIPELINE: iact ready of every cluster's PEs, 1 for unused clusters (router mode 0), like the
+  // router chain, which ignores the PEs of such a cluster.
+  wire [                    CLUSTERS*NUM_GLB_IACT-1:0] iact_pe_ready_w;
+  wire [                    CLUSTERS*NUM_GLB_IACT-1:0] iact_ready_sel_w;  // Value for the register iact_ready_o
   wire [TRANS_BITWIDTH_WGHT*CLUSTERS*NUM_GLB_WGHT-1:0] wght_data_i_w;
   wire [                    CLUSTERS*NUM_GLB_WGHT-1:0] wght_enable_i_w;
   // ROUTER_PIPELINE: weights still in the register stage (COMPUTING starts no computation before they arrived)
@@ -402,7 +406,7 @@ module OpenEye_Parallel #(
       filters_reg                 <= filters_i;
       iact_channels_per_pe_i_reg  <= iact_channels_per_pe_i;
       compute_mask_i_reg          <= compute_mask_i;
-      iact_ready_o                <= iact_ready_o_w;
+      iact_ready_o                <= iact_ready_sel_w;
       psum_data_i_reg             <= psum_data_i;
       psum_ready_i_reg            <= psum_ready_i;
       psum_ready_o                <= psum_ready_o_cluster_reg;
@@ -532,6 +536,7 @@ module OpenEye_Parallel #(
         wire [ IACT_MEM_ADDR_BITS*NUM_GLB_IACT-1:0] iact_addr_i_cluster_w;
         wire [                    NUM_GLB_IACT-1:0] iact_enable_i_cluster_w;
         wire [                    NUM_GLB_IACT-1:0] iact_ready_o_cluster_w;
+        wire [                    NUM_GLB_IACT-1:0] pe_iact_ready_cluster_w;   // PE ready before the router
 
         ///WGHT Connection
         //////////////////////////////////
@@ -670,6 +675,7 @@ module OpenEye_Parallel #(
             .ext_mem_iact_addr_i  (iact_addr_i_cluster_w),
             .ext_mem_iact_enable_i(iact_enable_i_cluster_w),
             .ext_mem_iact_ready_o (iact_ready_o_cluster_w),
+            .pe_iact_ready_o      (pe_iact_ready_cluster_w),
 
             ///WGHT Connection
             //////////////////////////////////
@@ -796,7 +802,10 @@ module OpenEye_Parallel #(
                               cr_gen * NUM_GLB_IACT * ROUTER_MODES_IACT +
                               g_gen * ROUTER_MODES_IACT +: ROUTER_MODES_IACT];
           end
-          if (CLUSTER_COLUMNS == 2) begin : gen_side_connect
+          // ROUTER_PIPELINE: no iact link between the columns. No iact mode in use has the side as source
+          // or destination (the mapper raises an error for modes 3 and 33), so the link only lengthened
+          // the paths through the routers of both columns.
+          if ((CLUSTER_COLUMNS == 2) && (ROUTER_PIPELINE == 0)) begin : gen_side_connect
             assign gen_x[cc_gen].gen_y[cr_gen].enable_src_side_iact_cluster_w[g_gen] = gen_x[(cc_gen + 1) % CLUSTER_COLUMNS].gen_y[cr_gen].enable_dst_side_iact_cluster_w[g_gen];
             assign gen_x[cc_gen].gen_y[cr_gen].ready_dst_side_iact_cluster_w[g_gen]  = gen_x[(cc_gen + 1) % CLUSTER_COLUMNS].gen_y[cr_gen].ready_src_side_iact_cluster_w[g_gen];
             assign gen_x[cc_gen].gen_y[cr_gen].data_src_side_iact_cluster_w[g_gen*TRANS_BITWIDTH_IACT+: TRANS_BITWIDTH_IACT]
@@ -805,6 +814,9 @@ module OpenEye_Parallel #(
             assign gen_x[cc_gen].gen_y[cr_gen].enable_src_side_iact_cluster_w[g_gen] = 0;
             assign gen_x[cc_gen].gen_y[cr_gen].ready_dst_side_iact_cluster_w[g_gen]  = 0;
             assign gen_x[cc_gen].gen_y[cr_gen].data_src_side_iact_cluster_w[g_gen*TRANS_BITWIDTH_IACT+: TRANS_BITWIDTH_IACT] = 0;
+            wire unused_side_iact = &{1'b0, gen_x[cc_gen].gen_y[cr_gen].enable_dst_side_iact_cluster_w[g_gen],
+                                      gen_x[cc_gen].gen_y[cr_gen].ready_src_side_iact_cluster_w[g_gen],
+                                      gen_x[cc_gen].gen_y[cr_gen].data_dst_side_iact_cluster_w[g_gen*TRANS_BITWIDTH_IACT+: TRANS_BITWIDTH_IACT]};
           end
           if (cr_gen != CLUSTER_ROWS - 1) begin : gen_router_iact_bottom_connect
               assign gen_x[cc_gen].gen_y[cr_gen + 1].data_src_top_iact_cluster_w[g_gen*TRANS_BITWIDTH_IACT+: TRANS_BITWIDTH_IACT] = 
@@ -840,6 +852,9 @@ module OpenEye_Parallel #(
                         g_gen * IACT_MEM_ADDR_BITS +: IACT_MEM_ADDR_BITS];
           assign gen_x[cc_gen].gen_y[cr_gen].iact_enable_i_cluster_w[g_gen] = iact_enable_i_w[cc_gen*NUM_GLB_IACT*CLUSTER_ROWS+cr_gen*NUM_GLB_IACT+g_gen];
           assign iact_ready_o_w[cc_gen*NUM_GLB_IACT*CLUSTER_ROWS+cr_gen*NUM_GLB_IACT+g_gen] = gen_x[cc_gen].gen_y[cr_gen].iact_ready_o_cluster_w[g_gen];
+          assign iact_pe_ready_w[cc_gen*NUM_GLB_IACT*CLUSTER_ROWS+cr_gen*NUM_GLB_IACT+g_gen] =
+              gen_x[cc_gen].gen_y[cr_gen].pe_iact_ready_cluster_w[g_gen] |
+              (gen_x[cc_gen].gen_y[cr_gen].router_mode_iact_i_w[g_gen*ROUTER_MODES_IACT+: ROUTER_MODES_IACT] == 0);
         end
 
         for (pec_gen = 0; pec_gen < PE_COLUMNS; pec_gen = pec_gen + 1) begin
@@ -954,6 +969,31 @@ module OpenEye_Parallel #(
           assign gen_x[cc_gen].gen_y[cr_gen].psum_ready_i_cluster_w[g_gen] = psum_ready_i_reg[cc_gen*NUM_GLB_PSUM+cr_gen*CLUSTER_COLUMNS*NUM_GLB_PSUM+g_gen];
         end
       end
+    end
+  endgenerate
+
+  // -------------------------------------------------------------------
+  // Iact ready for the iact_stream_constructors. They only start a burst when all bits are 1
+  // (OpenEye_FPGA ANDs them), so with ROUTER_PIPELINE=1 the ready chain through the routers of a
+  // column (combinational over all rows) is replaced by the registered iact ready of the PEs of every
+  // cluster and an AND over all clusters: one cycle more, the same for all constructors, so they stay
+  // in step; OpenEye_FPGA sees the start of a computation (ready falls) one cycle later.
+  // -------------------------------------------------------------------
+  generate
+    if (ROUTER_PIPELINE != 0) begin : gen_iact_ready_tree
+      reg [CLUSTERS*NUM_GLB_IACT-1:0] iact_pe_ready_q;
+      always @(posedge clk_i, negedge rst_n) begin
+        if (!rst_n) begin
+          iact_pe_ready_q <= 0;
+        end else begin
+          iact_pe_ready_q <= iact_pe_ready_w;
+        end
+      end
+      assign iact_ready_sel_w = {(CLUSTERS*NUM_GLB_IACT){&iact_pe_ready_q}};
+      wire unused_router_iact_ready = &{1'b0, iact_ready_o_w};
+    end else begin : gen_iact_ready_router
+      assign iact_ready_sel_w = iact_ready_o_w;
+      wire unused_iact_pe_ready = &{1'b0, iact_pe_ready_w};
     end
   endgenerate
 
