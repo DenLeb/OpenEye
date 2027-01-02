@@ -1,11 +1,8 @@
 # Concept: pipelined router links for large arrays (2x6, 2x8) at 187.5 MHz
 
-Status (2027-01-02): step 1 implemented (`ROUTER_PIPELINE`, `URAM_CASCADE_HEIGHT`, `max_fanout`, IP 2.0);
-steps 2-4 open. Differences to section 3.2/3.4 as built: the router mode registers sit in `OpenEye_Parallel`
-(per cluster, `SERIAL` branch), not in `OpenEye_Cluster`; the weight stage is the existing port register of
-`OpenEye_Parallel` (`wght_data_i_reg`); `psum_pipeline` gets the weight enable delayed as well
-(`wght_busy_psum` in `OpenEye_FPGA.v`), because its wait in `WAIT_TO_SEND_READY_SIGNAL` must match
-`cycle_break_counter`. `ROUTER_PIPELINE=0` is cycle-identical to before.
+Status (2027-01-02): steps 1-3 implemented with `ROUTER_PIPELINE=1` (IP 2.0/2.1); the psum links (3.3)
+are still open (section 8). `ROUTER_PIPELINE=0` is cycle-identical to before. Section 8 describes what was
+built; it differs from sections 3.1-3.3, which are kept as the original proposal.
 
 ## 1. Problem
 
@@ -158,3 +155,59 @@ muxes inside a cluster, only the links between clusters get registers.
 2. 3.1 iact links with hold-off and delayed compute; small system simulations.
 3. 3.3 psum links; small system simulations.
 4. Full verification (section 5), zu19 builds, documentation (`OpenEye_FPGA_documentation.md`, CLAUDE.md).
+
+## 8. As built (steps 1-3)
+
+All parts are active only with `ROUTER_PIPELINE=1` (environment, RTL and IP parameter), except the two
+attributes of step 1.
+
+**Step 1** (`5c45a2c`):
+- The weights pass the port register of `OpenEye_Parallel` (`wght_data_i_reg`, `wght_enable_i_reg`);
+  `COMPUTING` starts no pass while the stage holds weights (`wght_stage_busy`). `psum_pipeline` sees the
+  weight enable delayed as well (`wght_busy_psum` in `OpenEye_FPGA.v`): its wait in
+  `WAIT_TO_SEND_READY_SIGNAL` and `cycle_break_counter` count the same cycles and must not drift apart.
+- The iact and psum router modes get one register per cluster (`OpenEye_Parallel`, `SERIAL` branch, not
+  in `OpenEye_Cluster`); they come from the router configurator, which computes them from the turns.
+- `URAM_CASCADE_HEIGHT` (Vivado attribute `cascade_height` on the UltraRAM buffers) and `max_fanout 32` on
+  `fsm_current_state`/`fsm_cycle` of `OpenEye_FPGA.v`.
+
+**Step 2** (`adcaa6a`, iact, class A and C), instead of the link stages of 3.1:
+- Fact not known when 3.1 was written: every cluster row takes `iact_choose` from its own
+  `iact_stream_constructor`, in step with the data of the sending row. A register in the data links
+  would need the choose signals of every row delayed by its distance to the sender, which changes with
+  the iact turn.
+- But the constructors start a burst only if **all** iact ready bits are 1 (`OpenEye_FPGA.v` ANDs them),
+  so the ready chain through the routers only delivers "all PEs ready". `OpenEye_Parallel` therefore
+  registers the iact ready of the PEs of every cluster (`pe_iact_ready_o` of `OpenEye_Cluster`, 1 for
+  clusters in router mode 0, which the router chain ignores as well) and ANDs the registers over all
+  clusters. One cycle later for every constructor, so they stay in step; `OpenEye_FPGA` sees the start
+  of a computation one cycle later. The router ready outputs are unused and removed by synthesis.
+- No iact link between the two columns: no iact mode in use has the side as source or destination; the
+  link only made the ready and data paths run through both columns (16 routers on 2x8). The mappers raise
+  an error for the unreachable modes 3/33.
+- The data paths are unchanged (combinational through the rows of a package).
+
+**Step 3** (config registers, class D):
+- `KEEP_CONFIG` (`PE.v`, set from `ROUTER_PIPELINE`): Vivado attribute `keep` on the config register
+  `stream_data`. All PEs of a cluster get the same config stream, so synthesis merged their registers
+  into one with a fanout of 45 across the PEs (a critical path of 2x8 PM2 dense). About 27 flip-flops
+  per PE. No change in behaviour.
+
+**Psum ready (class B), still open.** Tried: a register on the psum ready from the row below
+(`ready_dst_bottom_psum`) with the waits grown to `3 * needed_y_cls`. 1-row packages passed, every
+multi-row package (5x5, 7x7) and the dense layer of MNIST hung in `WAIT_FOR_RESULTS`. The reason: the
+same ready is two things at once.
+- A valid/ready handshake of the PEs: `PE.v` passes `psum_enable_i` only while `psum_ready_i` is 1, and a
+  PE passes its ready on combinationally (`psum_ready_o = psum_ready_i & psum_select`). A plain register
+  loses psums.
+- The status "all PEs of the package are done": `psum_pipeline` samples `psum_ready_o` of
+  `OpenEye_Parallel` once in `CALCULATE_PSUM` (`results_ready`). A skid buffer per link would keep the
+  handshake right, but its ready only says "buffer free", so this status would be wrong.
+
+Per row the chain costs 3 LUTs (router, PE, router); on 2x8 it runs through all 8 rows, although a
+package has at most 4 (Vivado does not know the router modes are constant). A fix needs both: a skid
+buffer (data, enable, ready) on the downward psum link, and a separate registered "done" status per
+cluster for `results_ready` (like the iact ready tree of step 2). Not done yet.
+
+Cost with `ROUTER_PIPELINE=1`: a few cycles per pass (conv 8x8 on 2x2: 31 cycles, 0.3 %).
+

@@ -487,6 +487,7 @@ module PE #(
     parameter integer TRANS_BITWIDTH_IACT     = 16, // 3 * 8 bit data OR 2 * 12 bit data OR 6 * 4 bit addresses
 
     parameter integer CONFIG_WORD_WIDTH       = 12, // Config stream
+    parameter integer KEEP_CONFIG             = 0,  // 1: Vivado attribute keep on the config register (no merging across PEs)
 
     // local parameters
     localparam integer CONFIG_FIELD_WIDTH    = 9,  // Bits of a config word that are stored (same value in OpenEye_Parallel.v)
@@ -898,7 +899,7 @@ module PE #(
   assign psum_ready_o = psum_ready_i & psum_select;
 
   // Calculated ceiled filters from filters depending on PARALLEL_MACS
-  reg [(CONFIG_WORDS*CONFIG_FIELD_WIDTH)-1:0] stream_data;
+  wire [(CONFIG_WORDS*CONFIG_FIELD_WIDTH)-1:0] stream_data;
   // raw_wght is captured in cycle 1 (data_stream_i bit 8, landing in
   // stream_data[8:0]), but two more shifts follow (cycle 2 and cycle 3),
   // each moving stream_data[8:0] up by 9 bits. By the time all three
@@ -923,15 +924,36 @@ module PE #(
   // ============================================================================
   // This process receives configuration parameters via the data_stream_i interface
   // Parameters are received in sequential and stored in stream_data
-  always @(posedge clk_i, negedge rst_ni) begin
-    if (!rst_ni) begin
-      stream_data <= 0;
-    end else begin
-      if (enable_stream_i) begin
-        stream_data <= {stream_data[(CONFIG_WORDS-1)*CONFIG_FIELD_WIDTH-1:0], data_stream_i[CONFIG_FIELD_WIDTH-1:0]};
+  // Config register. All PEs of a cluster get the same config stream, so synthesis merges their registers
+  // into one with a high fanout across the PEs (critical on 2x8); KEEP_CONFIG=1 (ROUTER_PIPELINE) keeps one
+  // register per PE. Both branches are the same register, only the attribute differs.
+  generate
+    if (KEEP_CONFIG != 0) begin : gen_config_keep
+      (* keep = "true" *) reg [(CONFIG_WORDS*CONFIG_FIELD_WIDTH)-1:0] stream_data_q;
+      always @(posedge clk_i, negedge rst_ni) begin
+        if (!rst_ni) begin
+          stream_data_q <= 0;
+        end else begin
+          if (enable_stream_i) begin
+            stream_data_q <= {stream_data_q[(CONFIG_WORDS-1)*CONFIG_FIELD_WIDTH-1:0], data_stream_i[CONFIG_FIELD_WIDTH-1:0]};
+          end
+        end
       end
+      assign stream_data = stream_data_q;
+    end else begin : gen_config
+      reg [(CONFIG_WORDS*CONFIG_FIELD_WIDTH)-1:0] stream_data_q;
+      always @(posedge clk_i, negedge rst_ni) begin
+        if (!rst_ni) begin
+          stream_data_q <= 0;
+        end else begin
+          if (enable_stream_i) begin
+            stream_data_q <= {stream_data_q[(CONFIG_WORDS-1)*CONFIG_FIELD_WIDTH-1:0], data_stream_i[CONFIG_FIELD_WIDTH-1:0]};
+          end
+        end
+      end
+      assign stream_data = stream_data_q;
     end
-  end
+  endgenerate
 
   // ============================================================================
   // Data Loading Handshake Flags

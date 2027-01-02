@@ -163,6 +163,7 @@ module PE_cluster #(
       `include "parameters_PE_cluster.vh"
     `endif
     parameter  TOP_CLUSTER            = 1,
+    parameter  KEEP_CONFIG            = 0,  // 1: no merging of the PE config registers (PE.v)
     // Approach 3: set to 1 to add horizontal iact pass-through ports for systolic GEMM
     parameter  SYSTOLIC_GEMM_EN       = 0,
     parameter  DEPTHWISE_ENABLED      = 0,
@@ -317,6 +318,7 @@ module PE_cluster #(
             .PARALLEL_MACS         (PARALLEL_MACS),
             .SPARSITY_EN           (SPARSITY_EN),
             .USE_DSP               (USE_DSP),
+            .KEEP_CONFIG           (KEEP_CONFIG),
             .DEPTHWISE_ENABLED     (DEPTHWISE_ENABLED),
             .SYSTOLIC_GEMM_EN      (SYSTOLIC_GEMM_EN),
             .DATA_IACT_BITWIDTH    (DATA_IACT_BITWIDTH),

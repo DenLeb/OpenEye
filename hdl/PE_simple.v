@@ -60,6 +60,7 @@ module PE_simple #(
 
     parameter integer NUM_GLB_IACT = 3,
     parameter integer CONFIG_WORD_WIDTH = 12,
+    parameter integer KEEP_CONFIG       = 0,   // Only in PE.v (config register attribute), here for the common port list
 
     // Fields of the config stream
     localparam integer FILTERS_WIDTH           = $clog2(PSUM_ADDR),

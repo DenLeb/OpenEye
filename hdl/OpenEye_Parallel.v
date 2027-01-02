@@ -617,6 +617,7 @@ module OpenEye_Parallel #(
             .CONFIG_WORD_WIDTH(CONFIG_WORD_WIDTH),
             .PSUM_DELAY_WIDTH (PSUM_DELAY_WIDTH),
             .PSUM_DELAY_STAGES(PSUM_DELAY_STAGES),
+            .KEEP_CONFIG      ((ROUTER_PIPELINE != 0) ? 1 : 0),
 
             .LEFT_CLUSTER  (clusters_x == 0),
             .TOP_CLUSTER   (clusters_y == 0)

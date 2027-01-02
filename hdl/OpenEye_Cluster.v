@@ -132,7 +132,8 @@ module OpenEye_Cluster #(
     parameter ROUTER_MODES_PSUM   = 3,
     parameter CONFIG_WORD_WIDTH   = 12,  // Config stream to the PEs
     parameter PSUM_DELAY_WIDTH    = 6,
-    parameter PSUM_DELAY_STAGES   = 22   // Delay of the psums behind the PEs, at least 1
+    parameter PSUM_DELAY_STAGES   = 22,  // Delay of the psums behind the PEs, at least 1
+    parameter KEEP_CONFIG         = 0    // 1: no merging of the PE config registers (PE.v)
 ) (
     input                                  clk_i,
     input                                  rst_ni,
@@ -283,6 +284,7 @@ module OpenEye_Cluster #(
       .TOP_CLUSTER      (TOP_CLUSTER),
       .SPARSITY_EN      (SPARSITY_EN),
       .USE_DSP          (USE_DSP),
+      .KEEP_CONFIG      (KEEP_CONFIG),
       .DEPTHWISE_ENABLED(DEPTHWISE_ENABLED),
 
       .DATA_IACT_BITWIDTH(DATA_IACT_BITWIDTH),
