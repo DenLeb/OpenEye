@@ -209,5 +209,12 @@ package has at most 4 (Vivado does not know the router modes are constant). A fi
 buffer (data, enable, ready) on the downward psum link, and a separate registered "done" status per
 cluster for `results_ready` (like the iact ready tree of step 2). Not done yet.
 
+**Result (zu19, xczu19eg -1, 187.5 MHz from the IOPLL, IP 2.1, `URAM_CASCADE_HEIGHT=4`):** all 2x8 builds of
+VGG-16, ResNet and MobileNet (i13) meet timing, PM1/PM2, dense/sparse, as do ResNet and MobileNet 2x6 PM2 sparse.
+With the default strategy 11 of 14 met (WNS +0.027 to +0.111 ns); the three 2x8 PM2 sparse builds (about 265k LUT,
+128/128 URAM, 609-871 RAMB36) needed `Performance_ExplorePostRoutePhysOpt` (WNS +0.022 to +0.059 ns). Their
+worst paths are the iact data/enable paths through the rows of a package into the PEs (11-13 levels, about 75 %
+routing), then the psum ready chain. Before (IP 1.9, no `ROUTER_PIPELINE`) 2x8 met only for PM1 dense.
+
 Cost with `ROUTER_PIPELINE=1`: a few cycles per pass (conv 8x8 on 2x2: 31 cycles, 0.3 %).
 
