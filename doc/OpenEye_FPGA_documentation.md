@@ -317,6 +317,13 @@ All other widths are localparams in `OpenEye_FPGA.v`, derived from these and fro
 
 The first two are environment variables only and work through the `enable` expressions in `regmap.yaml`; a layer that needs a missing register raises a `ValueError`. `yosys/gatemate.mk` shows a configuration with all optional features off (GateMate A1, see [deployment](source/fpga/deployment.md)).
 
+**Switches for large arrays (timing).** Both are RTL and IP parameters (environment for the tests), default 0; details in [router_pipeline_concept.md](router_pipeline_concept.md) section 8.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `ROUTER_PIPELINE` | `0` | `1` adds registers for 2x6/2x8 at 187.5 MHz: weight stage in `OpenEye_Parallel` (and the same delay for `psum_pipeline`, `wght_busy_psum`), one register of the iact/psum router modes per cluster, the iact ready as registered AND of the PE iact ready of all clusters, no iact link between the two columns (router modes 3/33 are rejected by the mappers), `KEEP_CONFIG` on the PE config registers. A few cycles more per pass (0.3 % for an 8x8 conv on 2x2). `0` is cycle-identical to before. The psum ready chain through the rows stays combinational |
+| `URAM_CASCADE_HEIGHT` | `0` | Vivado attribute `cascade_height` of the UltraRAM buffers (`RAM_SP_generic`, only with `URAM_BUFFERS`); `0` leaves the choice to Vivado. 4 was used on the zu19 |
+
 ### 3.8 Derived / Computed Parameters
 
 | Parameter | Formula | Description |
