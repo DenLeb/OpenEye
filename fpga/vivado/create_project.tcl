@@ -16,6 +16,8 @@
 #   -dir <dir>       parent directory of the project (default: current directory)
 #   -name <name>     project name (default: openeye_<board>)
 #   -pl_mhz <MHz>    frequency of pl_clk0, the clock of the whole PL (default: 100)
+#   -pl_src <PLL>    source of pl_clk0: IOPLL, RPLL or DPLL (default: Vivado chooses; on the te0865 it takes
+#                    the RPLL at 800 MHz, so 187.5 MHz needs IOPLL = 1500 MHz / 8)
 #   -ila 0|1         add the debug cores (default: 1, except kv260: 0, too few BRAMs)
 #   -firewall 0|1    put an AXI Firewall (MI side) between HPM0 and the register interconnect
 #                    (default: 0). If the DMA or OpenEye does not answer a register access,
@@ -79,7 +81,7 @@ set script_dir [file dirname [file normalize [info script]]]
 # ---------------------------------------------------------------------------
 proc usage {msg} {
     puts "ERROR: $msg"
-    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-check_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-impl_strategy name\] \[-reset_bufg 0|1\] \[-axis_slice 0|1\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
+    puts "usage: vivado -mode batch -source create_project.tcl -tclargs <te0865|zcu104|kv260> \[-ip_repo dir\] \[-dir dir\] \[-name name\] \[-pl_mhz MHz\] \[-pl_src IOPLL|RPLL|DPLL\] \[-ila 0|1\] \[-firewall 0|1\] \[-avoid_regions X1Y1,...\] \[-ps_if_regions X1Y0,...\] \[-avoid_rects SLICE_XaYb:SLICE_XcYd,...\] \[-check_rects SLICE_XaYb:SLICE_XcYd,...\] \[-avoid_margin rows\] \[-impl_strategy name\] \[-reset_bufg 0|1\] \[-axis_slice 0|1\] \[-build 0|1\] \[-jobs n\] \[-ip KEY=VALUE\]... \[-force\]"
     exit 1
 }
 
@@ -89,6 +91,7 @@ set opt(ip_repo) [expr {[info exists ::env(OPENEYE_IP_REPO)] ? $::env(OPENEYE_IP
 set opt(dir)     [pwd]
 set opt(name)    "openeye_$board"
 set opt(pl_mhz)  100
+set opt(pl_src)  ""
 set opt(ila)     [expr {$board eq "kv260" ? 0 : 1}]
 set opt(firewall) 0
 set opt(avoid_regions) ""
@@ -109,7 +112,7 @@ while {[llength $rest] > 0} {
     set key [lindex $rest 0]
     switch -- $key {
         -force { set opt(force) 1; set rest [lrange $rest 1 end]; continue }
-        -ip_repo - -dir - -name - -pl_mhz - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -check_rects - -avoid_margin - -impl_strategy - -reset_bufg - -axis_slice - -build - -jobs {
+        -ip_repo - -dir - -name - -pl_mhz - -pl_src - -ila - -firewall - -avoid_regions - -ps_if_regions - -avoid_rects - -check_rects - -avoid_margin - -impl_strategy - -reset_bufg - -axis_slice - -build - -jobs {
             if {[llength $rest] < 2} { usage "$key needs a value" }
             set opt([string range $key 1 end]) [lindex $rest 1]
         }
@@ -190,6 +193,7 @@ set ps_pl_side [list \
     CONFIG.PSU__FPGA_PL0_ENABLE {1} \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ $opt(pl_mhz) \
 ]
+if {$opt(pl_src) ne ""} { lappend ps_pl_side CONFIG.PSU__CRL_APB__PL0_REF_CTRL__SRCSEL $opt(pl_src) }
 if {$hpm1} { lappend ps_pl_side CONFIG.PSU__MAXIGP1__DATA_WIDTH {128} }
 
 # Configuration of the OpenEye IP that mt_open_eye_zu19eg uses (1x1 cluster, dense,
