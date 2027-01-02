@@ -89,6 +89,11 @@
 ///                           bit 3 iact buffer; 0: the synthesis tool decides
 ///   IACT_CONSTRUCTOR_SHRINK - Address bits fewer in the RAMs of the iact_stream_constructors than
 ///                           BUFFER_WIDTH_IACT + 5 - log2(CLUSTERS) (fewer input rows fit, more tiles)
+///   URAM_CASCADE_HEIGHT   - UltraRAM buffers: at most this many URAMs per cascade chain (Vivado
+///                           attribute cascade_height, shorter paths, a few LUTs); 0: Vivado decides
+///   ROUTER_PIPELINE       - 1: one register stage in the weight path to the clusters and on the router
+///                           modes of every cluster (shorter paths on large arrays, see
+///                           doc/router_pipeline_concept.md); 0: no stages
 ///   WGHT_PER_PE           - Weight words per PE
 ///   IACT_MEM_ADDR_WORDS   - Number of activation memory words
 ///   PSUM_MEM_ADDR_WORDS  - Number of partial-sum memory words
@@ -171,6 +176,8 @@ module OpenEye_FPGA #(
       parameter GAP_MULT_WIDTH = 16,      // Unsigned factor of the global average pooling
       parameter URAM_BUFFERS = 0,         // UltraRAM: bit 0 weights, bit 1 psums, bit 2 iact constructors, bit 3 iact buffer
       parameter IACT_CONSTRUCTOR_SHRINK = 0, // address bits fewer in the iact_stream_constructor RAMs
+      parameter URAM_CASCADE_HEIGHT = 0,  // UltraRAM buffers: at most this many URAMs per cascade chain (0: Vivado decides)
+      parameter ROUTER_PIPELINE = 0,      // 1: register stages in the weight path and on the router modes
       parameter IACT_ADDR_PER_PE = 9,
       parameter PSUM_PER_PE = 32,
   `else
@@ -414,7 +421,7 @@ reg [1023:0] fst_path;
   // -----------------------------------------------------------------------
   // Main FSM State and Cycle Counters
   // -----------------------------------------------------------------------
-  reg [CYCLE_WIDTH-1:0] fsm_cycle;                              // General-purpose per-state cycle counter; reset to 0 on every state transition.
+  (* max_fanout = 32 *) reg [CYCLE_WIDTH-1:0] fsm_cycle;       // General-purpose per-state cycle counter; reset to 0 on every state transition.
   wire [TRANS_IACT_WIDTH-1:0]       trans_cycles_iact; // Register for deciding, how many cycles are needed for transmissions for iact
   wire [TRANS_WGHT_WIDTH-1:0]       trans_cycles_wght; // Register for deciding, how many cycles are needed for transmissions for wght
   wire [TRANS_PSUM_WIDTH-1:0]       trans_cycles_psum; // Register for deciding, how many cycles are needed for transmissions for psum
@@ -638,6 +645,25 @@ reg [1023:0] fst_path;
   wire [TRANS_BITWIDTH_WGHT*CLUSTERS*NUM_GLB_WGHT-1:0] wght_data_i_w;
   assign wght_data_i_w = wght_buffer_data_r; // Direct wire: weight buffer output → accelerator weight input.
   reg [CLUSTERS*NUM_GLB_WGHT-1:0] wght_enable_i_reg;   // Per-GLB weight valid signals; built each cycle in the data-flow process to select which cluster rows receive data.
+  // ROUTER_PIPELINE: OpenEye_Parallel registers the weights once more. The wait of psum_pipeline
+  // (WAIT_TO_SEND_READY_SIGNAL) must see the weights as busy until they left this stage, like the
+  // cycle_break_counter of OpenEye_Parallel; wght_busy_psum is the enable for it.
+  wire [CLUSTERS*NUM_GLB_WGHT-1:0] wght_busy_psum;
+  generate
+    if (ROUTER_PIPELINE != 0) begin : gen_wght_stage_busy
+      reg [CLUSTERS*NUM_GLB_WGHT-1:0] wght_enable_stage_q;  // Copy of the weight stage in OpenEye_Parallel
+      always @(posedge clk_i, negedge rst_n) begin
+        if (!rst_n) begin
+          wght_enable_stage_q <= 0;
+        end else begin
+          wght_enable_stage_q <= wght_enable_i_reg;
+        end
+      end
+      assign wght_busy_psum = wght_enable_i_reg | wght_enable_stage_q;
+    end else begin : gen_no_wght_stage
+      assign wght_busy_psum = wght_enable_i_reg;
+    end
+  endgenerate
   wire [CLUSTERS*NUM_GLB_WGHT-1:0] wght_ready_o_reg;   // Back-pressure from OpenEye_Parallel weight inputs; all bits high when the PE array is ready for the next weight word.
 
   // Legacy iact wires (superseded by iact_*_oep_w wires driven from iact_stream_constructor)
@@ -697,7 +723,7 @@ reg [1023:0] fst_path;
   localparam WAIT_FOR_SENDING_RESULTS  = 4; // Decides next action: PSUM_SEND_RESULTS (send_data_out=1) or SEND_PSUM_TO_IACT / PSUM_IDLE.
   localparam SEND_PSUM_TO_IACT         = 6; // Quantizes psum values and writes results into quantized_value_reg for the main FSM to pack into the iact buffer.
 
-  reg [FSM_STATE_WIDTH-1:0] fsm_current_state;  // Current state of the main FSM.
+  (* max_fanout = 32 *) reg [FSM_STATE_WIDTH-1:0] fsm_current_state;  // Current state of the main FSM.
   reg [FSM_STATE_WIDTH-1:0] fsm_last_state;     // Previous main FSM state; useful for tracing transitions in simulation.
   //assign debug_fsm_current_state = fsm_current_state; // Expose current state on debug port.
 
@@ -2281,7 +2307,7 @@ end
       .psum_data_o_w(psum_data_o_w),
       .psum_enable_o(psum_enable_o),
       .router_mode_psum(router_mode_psum),
-      .wght_enable_i_reg(wght_enable_i_reg),
+      .wght_enable_i_reg(wght_busy_psum),
       .iact_enable_i_oep_w(iact_enable_i_oep_w),
       .compute_reg(compute_reg),
       .status_reg_enable_reg(status_reg_enable_reg),
@@ -2410,7 +2436,8 @@ end
             .DataWidth(IACT_RAM_CELLS_WORD_BITWIDTH),
             .AddrWidth(BUFFER_WIDTH_IACT),
             .Pipelined(1),
-            .UltraRam((URAM_BUFFERS / 8) % 2)       // bit 3: iact buffer in UltraRAM
+            .UltraRam((URAM_BUFFERS / 8) % 2),      // bit 3: iact buffer in UltraRAM
+            .CascadeHeight(URAM_CASCADE_HEIGHT)
         ) iact_layer_buffer (
             .clk_i(clk_i),
             .rd_en_i((iact_buffer_en_r[j_gen] & !iact_buffer_en_w[j_gen]) | residual_read),
@@ -2627,7 +2654,8 @@ end
         .DataWidth(TRANS_BITWIDTH_WGHT * CLUSTERS * NUM_GLB_WGHT),
         .AddrWidth(BUFFER_WIDTH_WGHT),
         .Pipelined(1),
-        .UltraRam(URAM_BUFFERS % 2)
+        .UltraRam(URAM_BUFFERS % 2),
+        .CascadeHeight(URAM_CASCADE_HEIGHT)
     ) wght_buffer (
         .clk_i  (clk_i),
         .rd_en_i(wght_buffer_en_r & !wght_buffer_en_w),
@@ -2661,7 +2689,8 @@ end
               .DataWidth(PSUM_BUFFER_WIDTH),
               .AddrWidth(BUFFER_WIDTH_PSUM),
               .Pipelined(1),
-              .UltraRam((URAM_BUFFERS / 2) % 2)
+              .UltraRam((URAM_BUFFERS / 2) % 2),
+              .CascadeHeight(URAM_CASCADE_HEIGHT)
           ) psum_buffer (
               .clk_i  (clk_i),
               .rd_en_i(psum_buffer_en_r[i_gen*((NUM_GLB_PSUM+1)/2)+j_gen*CLUSTER_COLUMNS*((NUM_GLB_PSUM+1)/2)+g_gen] & !psum_buffer_en_w[i_gen*((NUM_GLB_PSUM+1)/2)+j_gen*CLUSTER_COLUMNS*((NUM_GLB_PSUM+1)/2)+g_gen] & !quant_stall),
@@ -2940,7 +2969,8 @@ end
 
         .KERNEL_WIDTH     (KERNEL_WIDTH),
         .PSUM_DELAY_WIDTH (FILTERS_WIDTH),
-        .PSUM_DELAY_STAGES(PSUM_DELAY_STAGES)
+        .PSUM_DELAY_STAGES(PSUM_DELAY_STAGES),
+        .ROUTER_PIPELINE  (ROUTER_PIPELINE)
 
     ) OpenEye_Parallel (
         //Clock and Reset Ports

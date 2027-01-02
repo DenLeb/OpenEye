@@ -323,6 +323,14 @@ class OpenEyeParameters(object):
         self.URAM_BUFFERS = int(os.getenv("URAM_BUFFERS") or 0)
         if not 0 <= self.URAM_BUFFERS <= 15:
             raise ValueError(f"URAM_BUFFERS = {self.URAM_BUFFERS}: a bit mask from 0 to 15")
+        # UltraRAM buffers: at most this many URAMs per cascade chain (Vivado attribute, 0: Vivado decides)
+        self.URAM_CASCADE_HEIGHT = int(os.getenv("URAM_CASCADE_HEIGHT") or 0)
+        if not 0 <= self.URAM_CASCADE_HEIGHT <= 64:
+            raise ValueError(f"URAM_CASCADE_HEIGHT = {self.URAM_CASCADE_HEIGHT}: 0 to 64")
+        # 1: register stages in the weight path and on the router modes (doc/router_pipeline_concept.md)
+        self.ROUTER_PIPELINE = int(os.getenv("ROUTER_PIPELINE") or 0)
+        if self.ROUTER_PIPELINE not in (0, 1):
+            raise ValueError(f"ROUTER_PIPELINE = {self.ROUTER_PIPELINE}: 0 or 1")
         # Address bits fewer in the RAMs of the iact_stream_constructors (depth BUFFER_WIDTH_IACT + 5 - log2(clusters)
         # without it): saves block RAM, fewer input rows fit, so layers are split into more tiles.
         self.IACT_CONSTRUCTOR_SHRINK = int(os.getenv("IACT_CONSTRUCTOR_SHRINK") or 0)

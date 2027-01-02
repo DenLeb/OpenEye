@@ -18,6 +18,7 @@
 ///    DataWidth      - Width of a word, a multiple of WriteMaskWidth
 ///    Pipelined      - 1: one more output register
 ///    WriteMaskWidth - Number of write lanes; 1: wm is ignored
+///    CascadeHeight  - UltraRAM only: at most this many URAMs per cascade chain (0: tool default)
 ///    UltraRam       - 1: ram_style "ultra" (Xilinx UltraRAM, also for memories deeper than one
 ///                     URAM, which synthesis would otherwise put into block RAM because the cascade
 ///                     has no pipeline register); 0: the tool decides
@@ -37,7 +38,8 @@ module RAM_SP_generic #(
     parameter DataWidth = 8,
     parameter Pipelined = 0,
     parameter WriteMaskWidth = 1,
-    parameter UltraRam = 0
+    parameter UltraRam = 0,
+    parameter CascadeHeight = 0   // UltraRAM only: URAMs per cascade (0: the tool decides)
 ) (
     input  wire                 clk,
     input  wire                 cen,
@@ -64,21 +66,41 @@ module RAM_SP_generic #(
   // Keep a single memory array. The lanes share address and clock; only the
   // write enables differ. Technology-specific implementations need matching
   // write-mask support to map this to one physical memory macro.
+  // With CascadeHeight > 0 the UltraRAM cascade is split into chains of at most
+  // CascadeHeight URAMs (Vivado attribute cascade_height): a long cascade limits
+  // the clock, the chains are joined by LUT multiplexers. Both branches hold the
+  // same memory, only the attribute differs; the simulation and the testbench use
+  // the memory mem of the module (CascadeHeight 0).
   genvar lane;
   generate
-    for (lane = 0; lane < WriteMaskWidth; lane = lane + 1) begin : gen_write_lane
+    if ((UltraRam != 0) && (CascadeHeight > 0)) begin : gen_uram_cascade
+      (* ram_style = "ultra", cascade_height = CascadeHeight *) reg [DataWidth-1:0] mem_c [0:Depth-1];
+      for (lane = 0; lane < WriteMaskWidth; lane = lane + 1) begin : gen_write_lane
+        always @(posedge clk) begin
+          if (!cen && !rdwen && ((WriteMaskWidth == 1) || wm[lane])) begin
+            mem_c[a][lane*MaskWordWidth+:MaskWordWidth] <= d[lane*MaskWordWidth+:MaskWordWidth];
+          end
+        end
+      end
       always @(posedge clk) begin
-        if (!cen && !rdwen && ((WriteMaskWidth == 1) || wm[lane])) begin
-          mem[a][lane*MaskWordWidth+:MaskWordWidth] <= d[lane*MaskWordWidth+:MaskWordWidth];
+        if (!cen && rdwen) begin
+          memout <= mem_c[a];
+        end
+      end
+    end else begin : gen_mem
+      for (lane = 0; lane < WriteMaskWidth; lane = lane + 1) begin : gen_write_lane
+        always @(posedge clk) begin
+          if (!cen && !rdwen && ((WriteMaskWidth == 1) || wm[lane])) begin
+            mem[a][lane*MaskWordWidth+:MaskWordWidth] <= d[lane*MaskWordWidth+:MaskWordWidth];
+          end
+        end
+      end
+      always @(posedge clk) begin
+        if (!cen && rdwen) begin
+          memout <= mem[a];
         end
       end
     end
   endgenerate
-
-  always @(posedge clk) begin
-    if (!cen && rdwen) begin
-      memout <= mem[a];
-    end
-  end
 
 endmodule

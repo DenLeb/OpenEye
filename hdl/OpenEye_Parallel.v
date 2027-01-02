@@ -77,6 +77,7 @@
 ///   PE_COLUMNS             - Amount of columns of process elements
 ///   CLUSTER_ROWS           - Amount of rows of clusters
 ///   CLUSTER_COLUMNS        - Amount of columns of clusters
+///   ROUTER_PIPELINE        - 1: register stage for the weights and (SERIAL) the router modes per cluster
 ///   WGHT_PER_PE            - Maximum Wght Words in process element
 ///   PSUM_PER_PE            - Maximum Psum Words in process element
 ///   PSUM_PER_PE            - Psum words in PE
@@ -153,6 +154,7 @@ module OpenEye_Parallel #(
     parameter  KERNEL_WIDTH        = 4,   // At most CONFIG_FIELD_WIDTH-2
     parameter  PSUM_DELAY_WIDTH    = $clog2(PSUM_PER_PE+1),
     parameter  PSUM_DELAY_STAGES   = 22,  // Delay of the psums behind the PEs, at least 1
+    parameter  ROUTER_PIPELINE     = 0,   // 1: register the weights and (SERIAL) the router modes per cluster
     localparam IACT_MEM_ADDR_BITS  = $clog2(IACT_MEM_ADDR_WORDS),
     localparam PSUM_MEM_ADDR_BITS  = $clog2(PSUM_MEM_ADDR_WORDS),
     localparam PES                 = PE_COLUMNS * PE_ROWS,
@@ -254,6 +256,8 @@ module OpenEye_Parallel #(
   wire [                    CLUSTERS*NUM_GLB_IACT-1:0] iact_ready_o_w;
   wire [TRANS_BITWIDTH_WGHT*CLUSTERS*NUM_GLB_WGHT-1:0] wght_data_i_w;
   wire [                    CLUSTERS*NUM_GLB_WGHT-1:0] wght_enable_i_w;
+  // ROUTER_PIPELINE: weights still in the register stage (COMPUTING starts no computation before they arrived)
+  wire                                                 wght_stage_busy = (ROUTER_PIPELINE != 0) & (wght_enable_i_w != 0);
   wire                                                 compute_i_w;
   reg                                                  start_new_cycle;
   wire                                                 status_reg_enable_i_w;
@@ -431,7 +435,7 @@ module OpenEye_Parallel #(
         COMPUTING: begin
           compute_cluster_i_reg <= 0;
           cycle_break_counter   <= 0;
-          if (psum_transmitted_i & (iact_enable_i == 0) & (wght_enable_i == 0)) begin
+          if (psum_transmitted_i & (iact_enable_i == 0) & (wght_enable_i == 0) & !wght_stage_busy) begin
             cycle_break_counter <= cycle_break_counter + 1;
             if (cycle_break_counter >= {needed_y_cls_i_reg, 1'b0}) begin
               cycle_break_counter <= 0;
@@ -748,8 +752,10 @@ module OpenEye_Parallel #(
 
       assign iact_data_i_w             = iact_data_i;
       assign iact_enable_i_w           = iact_enable_i;
-      assign wght_data_i_w             = wght_data_i;
-      assign wght_enable_i_w           = wght_enable_i;
+      // ROUTER_PIPELINE: the weights and their enables take the register stage of the ports
+      // (wght_data_i_reg, wght_enable_i_reg); COMPUTING waits until the stage is empty.
+      assign wght_data_i_w             = ROUTER_PIPELINE ? wght_data_i_reg   : wght_data_i;
+      assign wght_enable_i_w           = ROUTER_PIPELINE ? wght_enable_i_reg : wght_enable_i;
 
       assign compute_i_w               = compute_i;
       assign status_reg_enable_i_w     = status_reg_enable_i;
@@ -764,10 +770,26 @@ module OpenEye_Parallel #(
         ///IACT ASSIGNMENTS
         for (g_gen = 0; g_gen < NUM_GLB_IACT; g_gen = g_gen + 1) begin
           if (SERIAL) begin : gen_serial_router_mode_iact
+            // ROUTER_PIPELINE: a register per cluster cuts the path from the router configurator
+            // (modes change with the iact turn) to the routers; the modes follow one cycle later.
+            if (ROUTER_PIPELINE) begin : gen_mode_reg
+              reg [ROUTER_MODES_IACT-1:0] mode_q;
+              always @(posedge clk_i, negedge rst_n) begin
+                if (!rst_n) begin
+                  mode_q <= 0;
+                end else begin
+                  mode_q <= router_mode_iact_i[cc_gen * CLUSTER_ROWS * NUM_GLB_IACT * ROUTER_MODES_IACT +
+                                               cr_gen * NUM_GLB_IACT * ROUTER_MODES_IACT +
+                                               g_gen * ROUTER_MODES_IACT +: ROUTER_MODES_IACT];
+                end
+              end
+              assign gen_x[cc_gen].gen_y[cr_gen].router_mode_iact_i_w[g_gen*ROUTER_MODES_IACT+: ROUTER_MODES_IACT] = mode_q;
+            end else begin : gen_mode_wire
               assign gen_x[cc_gen].gen_y[cr_gen].router_mode_iact_i_w[g_gen*ROUTER_MODES_IACT+: ROUTER_MODES_IACT] =
             router_mode_iact_i[cc_gen * CLUSTER_ROWS * NUM_GLB_IACT * ROUTER_MODES_IACT +
                               cr_gen * NUM_GLB_IACT * ROUTER_MODES_IACT +
                               g_gen * ROUTER_MODES_IACT +: ROUTER_MODES_IACT];
+            end
           end else begin : gen_parallel_router_mode_iact
               assign gen_x[cc_gen].gen_y[cr_gen].router_mode_iact_i_w[g_gen*ROUTER_MODES_IACT+: ROUTER_MODES_IACT] =
             router_mode_iact_reg[cc_gen * CLUSTER_ROWS * NUM_GLB_IACT * ROUTER_MODES_IACT +
@@ -861,10 +883,25 @@ module OpenEye_Parallel #(
         ///PSUM ASSIGNMENTS
         for (g_gen = 0; g_gen < NUM_GLB_PSUM; g_gen = g_gen + 1) begin
           if (SERIAL) begin : gen_serial_router_mode_psum
-            assign gen_x[cc_gen].gen_y[cr_gen].router_mode_psum_i_w[g_gen*ROUTER_MODES_PSUM+: ROUTER_MODES_PSUM] =
+            // ROUTER_PIPELINE: as for the iact modes (psum modes change with the psum turn).
+            if (ROUTER_PIPELINE) begin : gen_mode_reg
+              reg [ROUTER_MODES_PSUM-1:0] mode_q;
+              always @(posedge clk_i, negedge rst_n) begin
+                if (!rst_n) begin
+                  mode_q <= 0;
+                end else begin
+                  mode_q <= router_mode_psum_i[cc_gen * NUM_GLB_PSUM * ROUTER_MODES_PSUM +
+                                               cr_gen * CLUSTER_COLUMNS * NUM_GLB_PSUM * ROUTER_MODES_PSUM +
+                                               g_gen * ROUTER_MODES_PSUM+: ROUTER_MODES_PSUM];
+                end
+              end
+              assign gen_x[cc_gen].gen_y[cr_gen].router_mode_psum_i_w[g_gen*ROUTER_MODES_PSUM+: ROUTER_MODES_PSUM] = mode_q;
+            end else begin : gen_mode_wire
+              assign gen_x[cc_gen].gen_y[cr_gen].router_mode_psum_i_w[g_gen*ROUTER_MODES_PSUM+: ROUTER_MODES_PSUM] =
             router_mode_psum_i[cc_gen * NUM_GLB_PSUM * ROUTER_MODES_PSUM +
                               cr_gen * CLUSTER_COLUMNS * NUM_GLB_PSUM * ROUTER_MODES_PSUM +
                               g_gen * ROUTER_MODES_PSUM+: ROUTER_MODES_PSUM];
+            end
           end else begin : gen_parallel_router_mode_psum
             assign gen_x[cc_gen].gen_y[cr_gen].router_mode_psum_i_w[g_gen*ROUTER_MODES_PSUM+: ROUTER_MODES_PSUM] =
             router_mode_psum_reg[cc_gen * NUM_GLB_PSUM * ROUTER_MODES_PSUM +

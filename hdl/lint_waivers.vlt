@@ -136,6 +136,10 @@ lint_off -rule UNUSEDPARAM -file "*parameters_PE_cluster.vh" -match "*'USE_DSP'*
 lint_off -rule VARHIDDEN -file "*" -match "*'DMA_BITWIDTH'*"
 lint_off -rule VARHIDDEN -file "*parameters_FPGA.vh" -match "*'TRANSMISSIONS'*"
 
+// RAM_SP_generic with UltraRAM and CascadeHeight > 0: the memory is mem_c of the generate branch (Vivado
+// attribute cascade_height); mem stays for the simulation and the testbench, which use it with CascadeHeight 0.
+lint_off -rule UNUSEDSIGNAL -file "*RAM_SP_generic.v" -match "*'mem'*"
+
 // --- Older Verilator versions ----------------------------------------------
 // Version 5.020 (used by the CI) also reports the addition of a single bit, newer versions do not.
 lint_off -rule WIDTHEXPAND -file "*psum_pipeline.v" -match "*'fully_connected_layer' generates 1 bits*"

@@ -41,7 +41,8 @@ module RAM_SP
     // One mask bit per equal-sized subword. With the default value of 1,
     // writes remain unmasked and wr_mask_i may be left unconnected.
     parameter WriteMaskWidth = 1,
-    parameter UltraRam = 0
+    parameter UltraRam = 0,
+    parameter CascadeHeight = 0   // UltraRAM only: URAMs per cascade chain, see RAM_SP_generic
 ) (
     input   wire                        clk_i,
     // We deliberately leave out a reset here so that it is obvious 
@@ -91,7 +92,8 @@ module RAM_SP
             .DataWidth          (DataWidth),
             .Pipelined          (Pipelined),
             .WriteMaskWidth     (WriteMaskWidth),
-            .UltraRam           (UltraRam)
+            .UltraRam           (UltraRam),
+            .CascadeHeight      (CascadeHeight)
         ) impl (
             .clk                (clk),
             .cen                (cen),
